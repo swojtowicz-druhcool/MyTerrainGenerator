@@ -23,6 +23,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 |------|------|--------------|
 | 1 | `src/noise.js` | Perlin noise + fBm: stack octaves of smooth noise into hill shapes |
 | 2 | `src/heightfield.js` | Sample fBm on an N×N grid → `Float32Array` of heights (0..1) |
+| 2b | `src/erosion.js` | Hydraulic erosion: simulated raindrops carve the heights before drawing |
 | 3 | `src/mesh.js` | Cut the grid into chunks: a bounding box and LOD errors per chunk, and the one small grid all chunks share |
 | 4 | `src/frustum.js` | Frustum planes from the camera matrix, box-vs-frustum test |
 | 4b | `src/lod.js` | GeoMipMapping: index buffers per detail level, crack stitching, per-frame level choice |
@@ -75,6 +76,59 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 9 (done): erosion
+
+Every change is tagged **`[EROSION]`**. The new file `src/erosion.js` opens with
+an explanation.
+
+The problem: noise makes hills, but real mountains are shaped by water. Noise
+terrain looks "blobby": no gullies, no sharp ridges between them, no flat
+valley floors.
+
+The fix: **hydraulic erosion with droplets** (Hans Theobald Beyer, 2015).
+Simulate raindrops one at a time: each rolls downhill, digs soil where it's
+fast and carrying little, drops soil where it slows down, and evaporates.
+After ~130,000 drops, the paths many drops share have become gullies. Nobody
+drew them: they emerge.
+
+| Where | What changed |
+|-------|--------------|
+| `src/erosion.js` | **New.** `erodeHeightfield`: the droplet simulation, run in batches with progress. Also records where water **flowed** and where **sediment** settled |
+| `src/main.js` | A second cache level: noise → (erosion) → drawn heightfield, so erosion settings don't regenerate the noise. Progress in the status line |
+| `src/renderer.js` | `uploadErosionMap`; the fragment shader turns sediment into sand and darkens water channels; "Tint: Erosion" debug view |
+| `src/noise.js` | Exports its seeded random generator (droplet positions) |
+| `index.html` | Erosion section: toggle (R), rain amount, erosion grid |
+
+Design choices worth knowing:
+
+* **Fixed working resolution.** The droplets run on a resampled 513² copy
+  (257 or 1025 selectable), and the height *change* is interpolated back
+  onto the full grid. Same look and cost at any grid size; the detail noise
+  and normal map add the fine scale.
+* **Physical units, slider stays instant.** Heights are converted to texel
+  units assuming mountains about ¼ as tall as the map is wide. The Height
+  slider still just scales the result.
+* **Correct speed.** Speed grows going downhill (`v² − Δh·g`). Several
+  popular implementations have that sign flipped; the defaults here are tuned
+  for the physical version.
+* **Everything downstream just works:** normals, shadows, LOD bounds and
+  splatting all read the eroded heightfield like any other.
+
+Cost at 1025²: about 1 second (513² erosion grid, 0.5 drops per texel).
+
+Things to try:
+
+* Toggle **R** with a low sun (elevation ~15°): gullies and ridges show
+  best in raking light.
+* **Tint: Erosion**: blue = where water ran (branching channels), pink =
+  where sediment settled (valley floors).
+* **Rain** at 2 to 3: deep canyons and wide sediment plains. 0.1: barely weathered.
+* **Erosion grid 1025** for finer gullies (about 4× slower), 257 for broad
+  valleys in a fraction of a second.
+* Ideas to go further: thermal erosion (loose material slides until slopes
+  are stable: scree), rivers and lakes from the flow map, or running the
+  simulation on the GPU for millions of drops.
 
 ## Step 8 (done): shadows
 
@@ -379,11 +433,13 @@ Recommended order:
    triplanar mapping and height blending.
 8. ✅ **Shadows**. A heightfield shadow map: ray-march towards the sun on the
    GPU into a texture, rebuilt only when the sun or terrain change.
-9. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+9. ✅ **Erosion**. Droplet-based hydraulic erosion carves gullies and fills
+   valleys; its flow and sediment map paints the terrain.
+10. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't
    available in WebGL/WebGPU.
 
-Other directions worth exploring: erosion simulation, water, atmospheric
+Other directions worth exploring: water (rivers from the flow map), atmospheric
 scattering (a real sky), infinite/streaming terrain (a natural fit with chunks).

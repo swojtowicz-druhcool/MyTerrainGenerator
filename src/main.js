@@ -6,6 +6,7 @@ import { TerrainRenderer } from './renderer.js';
 import { FlyCamera } from './camera.js';
 import { buildSlopeMap } from './normalmap.js'; // [NORMAL MAP]
 import { buildMaterialTextures } from './materials.js'; // [TEXTURE SPLATTING]
+import { erodeHeightfield } from './erosion.js'; // [EROSION]
 
 
 // Above this grid size a rebuild takes seconds, so sliders only rebuild when
@@ -52,6 +53,12 @@ let frozenCullViewProj = null;
 // The heightfield only depends on the noise settings. Changing height scale
 // or [CHUNKS] chunk size only needs the mesh rebuilt, so we keep the last one.
 let cachedHeightfield = null, cachedKey = '';
+// [EROSION] Two levels of cache now:
+//   rawHeightfield   the noise only (slow to make at big sizes)
+//   cachedHeightfield the one we draw: raw + erosion (or raw itself if off)
+// so changing erosion settings re-erodes without re-generating the noise.
+let rawHeightfield = null, rawKey = '';
+let erosionMs = 0, erosionInfo = '';
 // [NORMAL MAP] The slope map depends only on the heightfield (not on the
 // Height slider: slopes are stored in 0..1 units and scaled in the shader),
 // so we only rebuild and re-upload it when the heightfield changes.
@@ -96,6 +103,10 @@ function readParams() {
   params.sunElevation = parseFloat($('sunElevation').value);
   params.sunAzimuth = parseFloat($('sunAzimuth').value);
   params.shadowSoftness = parseFloat($('shadowSoftness').value);
+  // [EROSION]
+  params.erosion = $('erosion').checked;
+  params.erosionDensity = parseFloat($('erosionDensity').value);
+  params.erosionResolution = parseInt($('erosionResolution').value, 10);
   // Grey out the controls that don't apply to the current LOD mode.
   for (const el of document.querySelectorAll('[data-mode]')) {
     el.classList.toggle('inactive', el.dataset.mode !== params.lodMode);
@@ -123,12 +134,42 @@ async function regenerate() {
     const t0 = performance.now();
     const key = [params.size, params.worldSize, params.seed, params.frequency, params.octaves,
                  params.persistence, params.lacunarity, params.exponent].join();
-    if (key !== cachedKey) {
-      cachedHeightfield = null; // let the old one be freed first
-      cachedHeightfield = generateHeightfield(params);
-      cachedKey = key;
+    if (key !== rawKey) { // [EROSION] was cachedKey / cachedHeightfield
+      cachedHeightfield = null; rawHeightfield = null; // let the old ones be freed first
+      rawHeightfield = generateHeightfield(params);
+      rawKey = key;
     }
     const t1 = performance.now();
+
+    // =========================================================================
+    // [EROSION] BEFORE: the noise heightfield went straight to the GPU.
+    // NOW: optionally run droplets over it first (erosion.js). It's slow-ish
+    // (seconds), so it runs in batches and shows its progress in between.
+    // =========================================================================
+    const fullKey = key + '|' + (params.erosion ? [params.erosionDensity, params.erosionResolution].join() : 'no erosion');
+    let erosionCached = true;
+    if (fullKey !== cachedKey) {
+      erosionCached = false;
+      const e0 = performance.now();
+      if (params.erosion) {
+        const result = await erodeHeightfield(rawHeightfield,
+          { seed: params.seed, density: params.erosionDensity, resolution: params.erosionResolution },
+          async (fraction) => {
+            statusEl.textContent = `Eroding: ${Math.round(fraction * 100)}%`;
+            await nextFrame(); // let the page repaint
+          });
+        cachedHeightfield = { size: rawHeightfield.size, heights: result.heights };
+        renderer.uploadErosionMap(result.map);
+        erosionInfo = `${result.stats.droplets.toLocaleString()} drops at ${result.stats.resolution}²`;
+      } else {
+        cachedHeightfield = rawHeightfield;
+        renderer.uploadErosionMap(null);
+        erosionInfo = 'off';
+      }
+      erosionMs = performance.now() - e0;
+      cachedKey = fullKey;
+    }
+    const tMesh = performance.now(); // [EROSION] mesh timing starts after erosion
     // [CHUNKS] Build chunks instead of one big mesh.
     // [GPU HEIGHTMAP] No heightScale here any more: heights stay 0..1 and the
     // shader scales them, so the Height slider doesn't rebuild anything.
@@ -165,7 +206,8 @@ async function regenerate() {
       `gpu memory ${mb(gpuBytes)}\n` +
       `grid step  ${(params.worldSize / (params.size - 1)).toFixed(1)} m\n` + // [WORLD SIZE]
       `noise      ${(t1 - t0).toFixed(0)} ms${t1 - t0 < 1 ? ' (cached)' : ''}\n` +
-      `mesh       ${(t2 - t1).toFixed(0)} ms\n` +
+      `erosion    ${erosionCached ? '0 ms (cached)' : erosionMs.toFixed(0) + ' ms'}, ${erosionInfo}\n` + // [EROSION]
+      `mesh       ${(t2 - tMesh).toFixed(0)} ms\n` +
       `normal map ${slopeMapCached ? '0 ms (cached)' : slopeMapMs.toFixed(0) + ' ms'}\n` + // [NORMAL MAP]
       `upload     ${(t3 - t2).toFixed(0)} ms\n` +
       `materials  ${materialsMs.toFixed(0)} ms (once, at startup)`; // [TEXTURE SPLATTING]
@@ -174,6 +216,7 @@ async function regenerate() {
   } catch (e) {
     statusEl.textContent = e.message + ' Try a smaller size.';
     cachedHeightfield = null; cachedKey = ''; // don't keep a heightfield the GPU refused
+    rawHeightfield = null; rawKey = '';       // [EROSION]
     slopeMapKey = '';
     // The previous terrain is still on screen: put the size back to match it.
     if (lastGoodSize) $('size').value = lastGoodSize;
@@ -200,12 +243,15 @@ for (const input of document.querySelectorAll('#panel input, #panel select')) {
     continue;
   }
   // 'input' fires continuously while dragging; 'change' fires on release.
+  // [EROSION] Erosion takes about a second even on small grids: its slider
+  // always waits for release.
+  const slow = input.id === 'erosionDensity';
   input.addEventListener('input', () => {
-    if (parseInt($('size').value, 10) <= LIVE_UPDATE_MAX_SIZE) regenerate();
+    if (!slow && parseInt($('size').value, 10) <= LIVE_UPDATE_MAX_SIZE) regenerate();
     else readParams(); // just update the number labels
   });
   input.addEventListener('change', () => {
-    if (input.type !== 'range' || parseInt($('size').value, 10) > LIVE_UPDATE_MAX_SIZE) regenerate();
+    if (input.type !== 'range' || slow || parseInt($('size').value, 10) > LIVE_UPDATE_MAX_SIZE) regenerate();
   });
 }
 $('randomSeed').addEventListener('click', () => {
@@ -221,8 +267,13 @@ window.addEventListener('keydown', (e) => {
                    KeyN: 'normalMap',                                                // [NORMAL MAP] N
                    KeyG: 'detail',                                                   // [DETAIL NOISE] G
                    KeyT: 'splat',                                                    // [TEXTURE SPLATTING] T
-                   KeyH: 'shadows' }[e.code];                                        // [SHADOWS] H
-  if (toggle) { $(toggle).checked = !$(toggle).checked; readParams(); }
+                   KeyH: 'shadows',                                                  // [SHADOWS] H
+                   KeyR: 'erosion' }[e.code];                                        // [EROSION] R
+  if (toggle) {
+    $(toggle).checked = !$(toggle).checked;
+    if (toggle === 'erosion') regenerate(); // [EROSION] changes the terrain itself
+    else readParams();
+  }
 });
 
 // [CDLOD] Height of a point above the terrain directly below it (nearest

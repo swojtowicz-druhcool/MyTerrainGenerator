@@ -7,7 +7,8 @@
 
 // Small deterministic random number generator, so the same seed always
 // produces the same terrain. (Math.random() can't be seeded.)
-function mulberry32(seed) {
+// [EROSION] exported: erosion.js scatters its droplets with it.
+export function mulberry32(seed) {
   return function () {
     seed |= 0;
     seed = (seed + 0x6d2b79f5) | 0;

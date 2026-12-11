@@ -34,7 +34,7 @@
   <canvas id="gl"></canvas>
 
   <div id="panel">
-    <h1>Heightfield terrain: CDLOD + shadows</h1>
+    <h1>Heightfield terrain: CDLOD + erosion</h1>
 
     <label>Grid size
       <select id="size">
@@ -76,6 +76,18 @@
     </label>
     <button id="randomSeed">Random seed</button>
 
+    <!-- [EROSION] water droplets carve the heightfield before it's drawn -->
+    <h2>Erosion</h2>
+    <label class="check"><input id="erosion" type="checkbox" checked> Hydraulic erosion <kbd>R</kbd></label>
+    <label>Rain (drops / texel) <input id="erosionDensity" type="range" min="0.05" max="3" step="0.05" value="0.5"><output></output></label>
+    <label>Erosion grid
+      <select id="erosionResolution">
+        <option value="257">257 × 257 (fast, broad)</option>
+        <option value="513" selected>513 × 513</option>
+        <option value="1025">1025 × 1025 (slow, fine)</option>
+      </select><span></span>
+    </label>
+
     <!-- [CHUNKS] + [FRUSTUM CULLING] controls -->
     <h2>Chunks &amp; culling</h2>
     <label>Chunk / patch
@@ -96,6 +108,7 @@
         <option value="chunks">Chunks</option>
         <option value="lod">LOD level</option>
         <option value="materials">Materials (splat weights)</option> <!-- [TEXTURE SPLATTING] -->
+        <option value="erosion">Erosion (flow + sediment)</option> <!-- [EROSION] -->
       </select><span></span>
     </label>
 
@@ -158,7 +171,8 @@
       Normal map: wireframe + fly high, toggle N: coarse triangles, full-detail lighting.<br>
       Detail: 16 km world, fly low (Q), toggle G; wireframe shows the extra levels.<br>
       Splatting: fly close to a cliff, toggle Triplanar; Tint: Materials shows the weights.<br>
-      Shadows: drag Sun elevation down to 3° for long evening shadows.
+      Shadows: drag Sun elevation down to 3° for long evening shadows.<br>
+      Erosion: toggle R with a low sun; Tint: Erosion shows where water ran.
     </div>
   </div>
 

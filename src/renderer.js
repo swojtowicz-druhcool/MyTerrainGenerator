@@ -100,6 +100,17 @@
 //   Sky (ambient) light still reaches shadowed areas, so they're bluish.
 // =============================================================================
 //
+// =============================================================================
+// [EROSION] What changed in this file
+// -----------------------------------------------------------------------------
+// The eroded heights arrive through uploadTerrain() like any heightfield:
+// nothing changes for geometry, normals or shadows. What's new is the
+// EROSION MAP (uploadErosionMap): where water flowed and where sediment
+// settled. The fragment shader uses it to paint: sediment pushes the
+// material weights towards sand, flow darkens the ground (wet soil).
+// "Tint: Erosion" shows the map itself (blue = flow, pink = sediment).
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -297,6 +308,11 @@ uniform bool uShowWeights;                  // debug: colour = weights
 uniform bool uShadows;
 uniform sampler2D uShadowMap;   // R8: sunlight 0..1 per point of the terrain
 uniform float uShadowScale;     // shadow-map texels per heightmap texel
+// [EROSION]
+uniform bool uUseErosionMap;
+uniform sampler2D uErosionMap;  // RG8: R = water flow, G = sediment (erosion.js)
+uniform float uErosionScale;    // erosion-map texels per heightmap texel
+uniform bool uShowErosion;      // debug view
 
 ${DETAIL_GLSL}
 
@@ -412,6 +428,17 @@ void main() {
   w = mix(w, vec4(0.0, 0.0, 0.0, 1.0), smoothstep(0.70, 0.80, hRule)); // snow
   w = mix(w, vec4(0.0, 0.0, 1.0, 0.0), smoothstep(0.25, 0.45, slopeRule)); // steep = rock
 
+  // [EROSION] Where the droplets left sediment, the ground is sand/gravel
+  // (not on snow). The flow is used further down, to darken wet ground.
+  vec2 erosion = vec2(0.0);
+  if (uUseErosionMap) {
+    vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
+    vec2 uv = (texel * uErosionScale + 0.5) / vec2(textureSize(uErosionMap, 0));
+    erosion = texture(uErosionMap, uv).rg;
+    float sediment = smoothstep(0.15, 0.6, erosion.g) * (1.0 - w.w);
+    w = mix(w, vec4(1.0 - w.w, 0.0, 0.0, w.w), sediment);
+  }
+
   vec3 sand  = vec3(0.76, 0.70, 0.50);
   vec3 grass = vec3(0.25, 0.45, 0.18);
   vec3 rock  = vec3(0.42, 0.38, 0.34);
@@ -458,6 +485,9 @@ void main() {
     albedo *= 0.85 + 0.21 * (gradientNoise(big).x + 0.5 * gradientNoise(big * 2.3).x + 1.0) * 0.67;
   }
 
+  // [EROSION] Water channels: darker, damp soil (less on snow and rock).
+  albedo *= 1.0 - 0.35 * smoothstep(0.2, 0.9, erosion.r) * (w.x + w.y);
+
   // [TEXTURE SPLATTING] Debug: show the weights as colours
   // (sand yellow, grass green, rock red, snow white).
   if (uShowWeights) {
@@ -470,6 +500,12 @@ void main() {
   // colours stay readable when you fly far out to inspect the LOD rings.
   // [CDLOD] The LOD tint fades into the next level's colour as it morphs.
   if (uChunkTint != vec3(0.0)) albedo = mix(albedo, mix(uChunkTint, uTintNext, vMorph), 0.6);
+
+  // [EROSION] Debug: the erosion map itself (blue = flow, pink = sediment).
+  if (uShowErosion) {
+    albedo = mix(vec3(0.25), vec3(0.1, 0.4, 1.0), erosion.r);
+    albedo = mix(albedo, vec3(1.0, 0.3, 0.6), erosion.g);
+  }
 
   // --- Simple lighting: Lambert diffuse + sky ambient ---
   float diffuse = max(dot(n, uSunDir), 0.0);
@@ -488,7 +524,7 @@ void main() {
   // --- Distance fog ---
   float dist = length(vWorldPos - uCameraPos);
   float fog = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
-  if (uChunkTint != vec3(0.0) || uShowWeights) fog = 0.0; // [GEOMIPMAPPING] debug views: no fog
+  if (uChunkTint != vec3(0.0) || uShowWeights || uShowErosion) fog = 0.0; // [GEOMIPMAPPING] debug views: no fog
   outColor = vec4(mix(lit, uFogColor, fog), 1.0);
 }
 `;
@@ -556,7 +592,9 @@ export class TerrainRenderer {
                         // [TEXTURE SPLATTING]
                         'uSplat', 'uMaterials', 'uTexScale', 'uTriplanar', 'uHeightBlend', 'uShowWeights',
                         // [SHADOWS]
-                        'uShadows', 'uShadowMap', 'uShadowScale']) {
+                        'uShadows', 'uShadowMap', 'uShadowScale',
+                        // [EROSION]
+                        'uUseErosionMap', 'uErosionMap', 'uErosionScale', 'uShowErosion']) {
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
 
@@ -584,6 +622,9 @@ export class TerrainRenderer {
     // new terrain (so the shadow map knows it must be rebuilt).
     this.shadows = new TerrainShadows(gl);
     this.terrainVersion = 0;
+
+    this.erosionMap = null; // [EROSION] flow + sediment texture (uploadErosionMap)
+    this.erosionSize = 0;
 
     // [CDLOD] The patch's index buffers (triangles + wireframe lines).
     this.cdlodTriBuffer = gl.createBuffer();
@@ -740,6 +781,26 @@ export class TerrainRenderer {
       gl.texParameterf(gl.TEXTURE_2D_ARRAY, this.anisotropyExt.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, max));
     }
     return size * size * 4 * layers * 4 / 3; // bytes, with mipmaps
+  }
+
+  // ===========================================================================
+  // [EROSION] Upload the flow/sediment map: RG8 (2 bytes per texel), filtered
+  // and mipmapped like the others. null = no erosion: remove it.
+  // ===========================================================================
+  uploadErosionMap(map) {
+    const gl = this.gl;
+    if (this.erosionMap) { gl.deleteTexture(this.erosionMap); this.erosionMap = null; }
+    if (!map) return;
+    this.erosionMap = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.erosionMap);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, map.size, map.size, 0, gl.RG, gl.UNSIGNED_BYTE, map.data);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.erosionSize = map.size;
   }
 
   uploadNormalMap(levels) {
@@ -1037,6 +1098,15 @@ export class TerrainRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.uniform1i(this.uniforms.uShadows, shadows && this.shadows.texture ? 1 : 0);
     gl.uniform1f(this.uniforms.uShadowScale, (this.shadows.size - 1) / (this.gridSize - 1));
+
+    // [EROSION] The erosion map on unit 4.
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, this.erosionMap);
+    gl.uniform1i(this.uniforms.uErosionMap, 4);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1i(this.uniforms.uUseErosionMap, this.erosionMap ? 1 : 0);
+    gl.uniform1f(this.uniforms.uErosionScale, (this.erosionSize - 1) / (this.gridSize - 1));
+    gl.uniform1i(this.uniforms.uShowErosion, tintMode === 'erosion' && this.erosionMap ? 1 : 0);
 
     // [GPU HEIGHTMAP] BEFORE: each chunk bound its own VAO inside the loop.
     // NOW: every chunk uses the same grid, so bind it once for all of them.
