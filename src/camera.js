@@ -59,7 +59,11 @@ export class FlyCamera {
     const f = this.forward();
     const p = this.position;
     const view = lookAt(p, [p[0] + f[0], p[1] + f[1], p[2] + f[2]], [0, 1, 0]);
-    const proj = perspective(60 * Math.PI / 180, aspect, 1, 20000);
+    // [FRUSTUM CULLING] The far plane is now part of culling: chunks beyond
+    // it are skipped. Was 20000 (effectively "never"); 4000 still covers the
+    // whole 1024-wide terrain from nearby, and makes the frozen frustum a
+    // sensible size to look at.
+    const proj = perspective(60 * Math.PI / 180, aspect, 1, 4000);
     return multiply(proj, view);
   }
 }

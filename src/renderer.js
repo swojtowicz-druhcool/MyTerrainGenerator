@@ -1,5 +1,25 @@
 // Everything that talks to WebGL lives here.
 //
+// =============================================================================
+// [CHUNKS] + [FRUSTUM CULLING] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE (brute force): one vertex buffer, one VAO, one index buffer, and
+//   render() made a single gl.drawElements() call for the whole terrain.
+//
+// NOW: every chunk has its own vertex buffer + VAO (uploadTerrain), all chunks
+//   share one small index buffer, and render() LOOPS over the chunks:
+//
+//       for each chunk:
+//         if its bounding box is outside the camera frustum -> skip  [FRUSTUM CULLING]
+//         else bind its VAO and gl.drawElements()                    [CHUNKS]
+//
+//   So the number of draw calls is now "number of visible chunks". Each draw
+//   call costs some CPU time, which is why chunks shouldn't be too small.
+//
+//   There's also a debug-line shader (new) to draw chunk bounding boxes and
+//   the frozen frustum, so you can SEE culling happen.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -7,6 +27,9 @@
 //   4. Each frame: pick a shader, set uniforms, and  (gl.drawElements)
 //      the GPU runs the vertex shader once per vertex and the fragment
 //      shader once per pixel each triangle covers.
+
+import { extractFrustumPlanes, boxInFrustum } from './frustum.js'; // [FRUSTUM CULLING]
+import { invert, transformPoint } from './math.js';
 
 const VERTEX_SHADER = `#version 300 es
 layout(location = 0) in vec3 aPosition;
@@ -36,6 +59,7 @@ uniform vec3 uSunDir;      // direction TO the sun, normalised
 uniform vec3 uFogColor;
 uniform float uFogDensity;
 uniform bool uWireframe;
+uniform vec3 uChunkTint;   // [CHUNKS] debug: a colour per chunk (0,0,0 = off)
 
 out vec4 outColor;
 
@@ -62,6 +86,9 @@ void main() {
   albedo = mix(albedo, snow, smoothstep(0.70, 0.80, h));
   albedo = mix(albedo, rock, smoothstep(0.25, 0.45, slope)); // steep = rock
 
+  // [CHUNKS] Debug tint so you can see where one chunk ends and the next starts.
+  if (uChunkTint != vec3(0.0)) albedo = mix(albedo, uChunkTint, 0.45);
+
   // --- Simple lighting: Lambert diffuse + sky ambient ---
   float diffuse = max(dot(n, uSunDir), 0.0);
   vec3 lit = albedo * (vec3(1.0, 0.95, 0.85) * diffuse + vec3(0.25, 0.30, 0.40));
@@ -71,6 +98,25 @@ void main() {
   float fog = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
   outColor = vec4(mix(lit, uFogColor, fog), 1.0);
 }
+`;
+
+// [FRUSTUM CULLING] Debug shader for coloured lines (chunk boxes, frustum).
+const LINE_VERTEX_SHADER = `#version 300 es
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec3 aColor;
+uniform mat4 uViewProj;
+out vec3 vColor;
+void main() {
+  vColor = aColor;
+  gl_Position = uViewProj * vec4(aPosition, 1.0);
+}
+`;
+
+const LINE_FRAGMENT_SHADER = `#version 300 es
+precision mediump float;
+in vec3 vColor;
+out vec4 outColor;
+void main() { outColor = vec4(vColor, 1.0); }
 `;
 
 function compileShader(gl, type, source) {
@@ -105,30 +151,31 @@ export class TerrainRenderer {
     this.program = createProgram(gl, VERTEX_SHADER, FRAGMENT_SHADER);
     this.uniforms = {};
     for (const name of ['uViewProj', 'uCameraPos', 'uHeightScale', 'uSunDir',
-                        'uFogColor', 'uFogDensity', 'uWireframe']) {
+                        'uFogColor', 'uFogDensity', 'uWireframe', 'uChunkTint']) {
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
 
-    // A Vertex Array Object remembers our buffer + attribute setup,
-    // so drawing later is just "bind VAO, draw".
-    this.vao = gl.createVertexArray();
-    this.vertexBuffer = gl.createBuffer();
+    // [CHUNKS] BEFORE: one VAO + one vertex buffer created here for the whole
+    // terrain. NOW: each chunk gets its own (see uploadTerrain). Only the
+    // shared index buffers are created once, here.
+    this.chunks = [];
     this.triangleIndexBuffer = gl.createBuffer();
     this.lineIndexBuffer = gl.createBuffer();
-
-    gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
-    const stride = 6 * 4; // 6 floats per vertex, 4 bytes each
-    // attribute 0 = position: 3 floats starting at byte 0
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
-    // attribute 1 = normal: 3 floats starting at byte 12
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 3 * 4);
-    gl.bindVertexArray(null);
-
     this.triangleIndexCount = 0;
     this.lineIndexCount = 0;
+
+    // [FRUSTUM CULLING] Debug lines: one dynamic buffer refilled every frame.
+    this.lineProgram = createProgram(gl, LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER);
+    this.lineViewProjLoc = gl.getUniformLocation(this.lineProgram, 'uViewProj');
+    this.debugVao = gl.createVertexArray();
+    this.debugBuffer = gl.createBuffer();
+    gl.bindVertexArray(this.debugVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.debugBuffer);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 6 * 4, 0);     // position
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 6 * 4, 3 * 4); // colour
+    gl.bindVertexArray(null);
 
     // GPU timer. With vsync on, fps is capped at the monitor's refresh rate
     // (60/75/144...), so it can't tell you how much headroom is left. A timer
@@ -143,34 +190,53 @@ export class TerrainRenderer {
     gl.cullFace(gl.BACK);
   }
 
-  // Upload a mesh from mesh.js to the GPU. Called whenever the terrain changes.
-  // Throws if the GPU ran out of memory.
-  uploadMesh(mesh) {
+  // Upload a chunked terrain from mesh.js to the GPU. Called whenever the
+  // terrain changes. Throws if the GPU ran out of memory.
+  uploadTerrain(terrain) {
     const gl = this.gl;
+    this.deleteChunks();
+
+    // [CHUNKS] The index buffers are shared by all chunks. The
+    // ELEMENT_ARRAY_BUFFER binding is part of a VAO's state, so we upload
+    // with no VAO bound and attach a buffer to each chunk's VAO in render().
     gl.bindVertexArray(null);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, mesh.vertexData, gl.STATIC_DRAW);
-
-    // The ELEMENT_ARRAY_BUFFER binding is part of the VAO's state. We swap
-    // between the triangle and line index buffers while drawing (see render),
-    // so here we upload through the plain binding point with no VAO bound.
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.triangleIndexBuffer);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.triangleIndices, gl.STATIC_DRAW);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, terrain.triangleIndices, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.lineIndexBuffer);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, terrain.lineIndices, gl.STATIC_DRAW);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+    this.triangleIndexCount = terrain.triangleIndices.length;
+    this.lineIndexCount = terrain.lineIndices.length;
 
-    this.triangleIndexCount = mesh.triangleIndices.length;
-    this.lineIndexCount = 0; // stale: the caller re-uploads lines if needed
+    // [CHUNKS] One vertex buffer + one VAO per chunk. This is the same setup
+    // the brute-force version did once, now done once per chunk.
+    const stride = 6 * 4; // 6 floats per vertex, 4 bytes each
+    for (const chunk of terrain.chunks) {
+      const vao = gl.createVertexArray();
+      const vbo = gl.createBuffer();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, chunk.vertexData, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0); // position: 3 floats at byte 0
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+      gl.enableVertexAttribArray(1); // normal: 3 floats at byte 12
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 3 * 4);
+      gl.bindVertexArray(null);
+
+      // Keep only what rendering needs: GPU handles + bounding box. The CPU
+      // copy of the vertices (chunk.vertexData) can now be garbage collected.
+      this.chunks.push({
+        vao, vbo, min: chunk.min, max: chunk.max,
+        tint: debugTint(chunk.cx, chunk.cz),
+      });
+    }
     this.checkOutOfMemory();
   }
 
-  uploadLines(lineIndices) {
+  deleteChunks() {
     const gl = this.gl;
-    gl.bindVertexArray(null);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.lineIndexBuffer);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, lineIndices, gl.STATIC_DRAW);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
-    this.lineIndexCount = lineIndices.length;
-    this.checkOutOfMemory();
+    for (const c of this.chunks) { gl.deleteVertexArray(c.vao); gl.deleteBuffer(c.vbo); }
+    this.chunks = [];
   }
 
   // WebGL doesn't throw on errors: you have to ask. bufferData reports
@@ -180,8 +246,7 @@ export class TerrainRenderer {
     let err, oom = false;
     while ((err = gl.getError()) !== gl.NO_ERROR) if (err === gl.OUT_OF_MEMORY) oom = true;
     if (oom || gl.isContextLost()) {
-      this.triangleIndexCount = 0;
-      this.lineIndexCount = 0;
+      this.deleteChunks();
       throw new Error('The GPU ran out of memory for this grid size.');
     }
   }
@@ -200,7 +265,12 @@ export class TerrainRenderer {
     return w / h;
   }
 
-  render({ viewProj, cameraPos, heightScale, drawMode }) {
+  // viewProj:     the camera we draw with
+  // cullViewProj: the camera whose frustum decides what's visible. Normally
+  //               the same; different when "freeze culling" is on.
+  // Returns stats about what was drawn.
+  render({ viewProj, cullViewProj, cameraPos, heightScale, drawMode,
+           culling, tintChunks, showBoxes, showFrustum }) {
     const gl = this.gl;
     const fog = [0.62, 0.74, 0.86];
 
@@ -214,6 +284,19 @@ export class TerrainRenderer {
       gl.beginQuery(this.timerExt.TIME_ELAPSED_EXT, query);
     }
 
+    // =========================================================================
+    // [FRUSTUM CULLING] Decide which chunks are visible, BEFORE drawing.
+    // 6 planes from the matrix, then one box-vs-planes test per chunk.
+    // =========================================================================
+    const cullStart = performance.now();
+    const planes = extractFrustumPlanes(cullViewProj);
+    const visible = [];
+    for (const chunk of this.chunks) {
+      chunk.visible = !culling || boxInFrustum(planes, chunk.min, chunk.max);
+      if (chunk.visible) visible.push(chunk);
+    }
+    const cullMs = performance.now() - cullStart;
+
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.uniforms.uViewProj, false, viewProj);
     gl.uniform3fv(this.uniforms.uCameraPos, cameraPos);
@@ -222,7 +305,7 @@ export class TerrainRenderer {
     gl.uniform3fv(this.uniforms.uFogColor, fog);
     gl.uniform1f(this.uniforms.uFogDensity, 0.0006);
 
-    gl.bindVertexArray(this.vao);
+    let drawCalls = 0;
 
     if (drawMode === 'solid' || drawMode === 'both') {
       // Push filled triangles slightly back in depth so the wireframe
@@ -232,29 +315,92 @@ export class TerrainRenderer {
         gl.polygonOffset(1, 1);
       }
       gl.uniform1i(this.uniforms.uWireframe, 0);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.triangleIndexBuffer);
 
-      // ======================================================
-      //  THIS is the line that draws the terrain's triangles.
-      // ======================================================
-      gl.drawElements(gl.TRIANGLES, this.triangleIndexCount, gl.UNSIGNED_INT, 0);
+      // =======================================================================
+      // [CHUNKS] BEFORE: one gl.drawElements() for the whole terrain.
+      //          NOW:    one gl.drawElements() per VISIBLE chunk.
+      // =======================================================================
+      for (const chunk of visible) {
+        gl.uniform3fv(this.uniforms.uChunkTint, tintChunks ? chunk.tint : NO_TINT);
+        gl.bindVertexArray(chunk.vao);                                   // this chunk's vertices
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.triangleIndexBuffer); // shared indices
+
+        // ======================================================
+        //  THIS is the line that draws the terrain's triangles,
+        //  now once per chunk. Uint16 indices (UNSIGNED_SHORT).
+        // ======================================================
+        gl.drawElements(gl.TRIANGLES, this.triangleIndexCount, gl.UNSIGNED_SHORT, 0);
+        drawCalls++;
+      }
 
       gl.disable(gl.POLYGON_OFFSET_FILL);
     }
 
     if (drawMode === 'wire' || drawMode === 'both') {
       gl.uniform1i(this.uniforms.uWireframe, 1);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.lineIndexBuffer);
-      gl.drawElements(gl.LINES, this.lineIndexCount, gl.UNSIGNED_INT, 0);
+      // [CHUNKS] Same loop for the wireframe, with the shared line indices.
+      for (const chunk of visible) {
+        gl.bindVertexArray(chunk.vao);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.lineIndexBuffer);
+        gl.drawElements(gl.LINES, this.lineIndexCount, gl.UNSIGNED_SHORT, 0);
+        drawCalls++;
+      }
     }
 
     gl.bindVertexArray(null);
+
+    // [FRUSTUM CULLING] Debug overlay: chunk boxes and the culling frustum.
+    if (showBoxes || showFrustum) {
+      this.drawDebugLines(viewProj, showBoxes, showFrustum ? cullViewProj : null);
+    }
 
     if (query) {
       gl.endQuery(this.timerExt.TIME_ELAPSED_EXT);
       this.pendingQueries.push(query);
     }
     this.collectTimerResults();
+
+    return {
+      totalChunks: this.chunks.length,
+      visibleChunks: visible.length,
+      drawCalls,
+      trianglesDrawn: visible.length * (this.triangleIndexCount / 3),
+      cullMs,
+    };
+  }
+
+  // [FRUSTUM CULLING] Draw every chunk's bounding box (green = drawn,
+  // red = culled) and the outline of the culling frustum (yellow).
+  drawDebugLines(viewProj, showBoxes, frustumViewProj) {
+    const gl = this.gl;
+    const verts = [];
+    const line = (p, q, color) => verts.push(...p, ...color, ...q, ...color);
+
+    if (showBoxes) {
+      for (const c of this.chunks) {
+        const color = c.visible ? [0.1, 0.9, 0.2] : [0.95, 0.15, 0.1];
+        const corners = boxCorners(c.min, c.max);
+        for (const [i, j] of BOX_EDGES) line(corners[i], corners[j], color);
+      }
+    }
+
+    if (frustumViewProj) {
+      // The frustum is the cube -1..1 in clip space. Map its 8 corners back to
+      // world space with the inverse matrix to get the pyramid's corners.
+      const inv = invert(frustumViewProj);
+      const corners = boxCorners([-1, -1, -1], [1, 1, 1]).map(([x, y, z]) => transformPoint(inv, x, y, z));
+      for (const [i, j] of BOX_EDGES) line(corners[i], corners[j], [1, 0.85, 0.1]);
+    }
+
+    gl.useProgram(this.lineProgram);
+    gl.uniformMatrix4fv(this.lineViewProjLoc, false, viewProj);
+    gl.bindVertexArray(this.debugVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.debugBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+    gl.disable(gl.DEPTH_TEST); // draw on top so culled boxes under hills show too
+    gl.drawArrays(gl.LINES, 0, verts.length / 6);
+    gl.enable(gl.DEPTH_TEST);
+    gl.bindVertexArray(null);
   }
 
   collectTimerResults() {
@@ -273,6 +419,25 @@ export class TerrainRenderer {
     }
   }
 }
+
+const NO_TINT = [0, 0, 0];
+
+// [CHUNKS] A checkerboard of distinct debug colours, so neighbours differ.
+function debugTint(cx, cz) {
+  const palette = [[0.9, 0.3, 0.3], [0.3, 0.5, 0.95], [0.95, 0.8, 0.2], [0.7, 0.35, 0.9]];
+  return palette[(cx & 1) + 2 * (cz & 1)];
+}
+
+// 8 corners of a box; corner index bits = (x, y, z) choose min or max.
+function boxCorners(min, max) {
+  const out = [];
+  for (let i = 0; i < 8; i++) {
+    out.push([i & 1 ? max[0] : min[0], i & 2 ? max[1] : min[1], i & 4 ? max[2] : min[2]]);
+  }
+  return out;
+}
+// The 12 edges of a box: pairs of corners that differ in exactly one bit.
+const BOX_EDGES = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
 
 function normalize(v) {
   const l = Math.hypot(v[0], v[1], v[2]);

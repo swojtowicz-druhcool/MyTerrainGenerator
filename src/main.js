@@ -1,7 +1,7 @@
-// Wires everything together: UI -> heightfield -> mesh -> GPU -> screen.
+// Wires everything together: UI -> heightfield -> chunks -> GPU -> screen.
 
 import { generateHeightfield } from './heightfield.js';
-import { buildTerrainMesh, buildLineIndices } from './mesh.js';
+import { buildChunkedTerrain } from './mesh.js'; // [CHUNKS] was buildTerrainMesh
 import { TerrainRenderer } from './renderer.js';
 import { FlyCamera } from './camera.js';
 
@@ -22,9 +22,15 @@ const camera = new FlyCamera(canvas);
 const $ = (id) => document.getElementById(id);
 const params = {};
 let genStats = '';
-let builtSize = 0;       // grid size of the mesh currently on the GPU
-let linesBuiltFor = 0;   // grid size the wireframe index buffer was built for
 let busy = false, pending = false;
+
+// [FRUSTUM CULLING] When "freeze" is on, culling keeps using the camera
+// matrix from the moment you froze it, while you fly somewhere else to look.
+let frozenCullViewProj = null;
+
+// The heightfield only depends on the noise settings. Changing height scale
+// or [CHUNKS] chunk size only needs the mesh rebuilt, so we keep the last one.
+let cachedHeightfield = null, cachedKey = '';
 
 function readParams() {
   params.size = parseInt($('size').value, 10);
@@ -36,6 +42,11 @@ function readParams() {
   params.exponent = parseFloat($('exponent').value);
   params.heightScale = parseFloat($('heightScale').value);
   params.drawMode = $('drawMode').value;
+  // [CHUNKS] + [FRUSTUM CULLING] options
+  params.chunkQuads = parseInt($('chunkQuads').value, 10);
+  params.culling = $('culling').checked;
+  params.showBoxes = $('showBoxes').checked;
+  params.tintChunks = $('tintChunks').checked;
 
   // Show slider values next to the sliders.
   for (const input of document.querySelectorAll('#panel input[type=range]')) {
@@ -57,28 +68,31 @@ async function regenerate() {
 
   try {
     const t0 = performance.now();
-    const heightfield = generateHeightfield(params);
+    const key = [params.size, params.seed, params.frequency, params.octaves,
+                 params.persistence, params.lacunarity, params.exponent].join();
+    if (key !== cachedKey) {
+      cachedHeightfield = null; // let the old one be freed first
+      cachedHeightfield = generateHeightfield(params);
+      cachedKey = key;
+    }
     const t1 = performance.now();
-    const mesh = buildTerrainMesh(heightfield, WORLD_SIZE, params.heightScale);
+    // [CHUNKS] Build chunks instead of one big mesh.
+    const terrain = buildChunkedTerrain(cachedHeightfield, WORLD_SIZE, params.heightScale, params.chunkQuads);
     const t2 = performance.now();
-    renderer.uploadMesh(mesh);
-    gpuFinish();
+    renderer.uploadTerrain(terrain);
+    renderer.gl.finish(); // wait for the GPU so the upload time is honest
     const t3 = performance.now();
 
-    builtSize = params.size;
-    linesBuiltFor = 0;
-    const gpuBytes = mesh.vertexData.byteLength + mesh.triangleIndices.byteLength;
+    const n = terrain.chunkQuads + 1;
+    const gpuBytes = terrain.chunks.length * n * n * 6 * 4 + terrain.triangleIndices.byteLength;
     genStats =
-      `vertices   ${mesh.vertexCount.toLocaleString()}\n` +
-      `triangles  ${mesh.triangleCount.toLocaleString()}\n` +
+      `vertices   ${terrain.vertexCount.toLocaleString()}\n` +
+      `triangles  ${terrain.triangleCount.toLocaleString()}\n` +
       `gpu memory ${mb(gpuBytes)}\n` +
-      `noise      ${(t1 - t0).toFixed(0)} ms\n` +
+      `noise      ${(t1 - t0).toFixed(0)} ms${t1 - t0 < 1 ? ' (cached)' : ''}\n` +
       `mesh       ${(t2 - t1).toFixed(0)} ms\n` +
       `upload     ${(t3 - t2).toFixed(0)} ms`;
     statusEl.textContent = '';
-    // `mesh` and `heightfield` go out of scope here, so the browser can free
-    // the CPU copies: the GPU has its own copy now.
-    ensureLines();
   } catch (e) {
     genStats = '';
     statusEl.textContent = e.message + ' Try a smaller size.';
@@ -89,35 +103,12 @@ async function regenerate() {
   if (pending) { pending = false; regenerate(); }
 }
 
-// Build the wireframe index buffer only when a wireframe mode is selected.
-function ensureLines() {
-  if (params.drawMode === 'solid' || linesBuiltFor === builtSize || !builtSize) return;
-  try {
-    const lines = buildLineIndices(builtSize);
-    renderer.uploadLines(lines);
-    linesBuiltFor = builtSize;
-  } catch (e) {
-    statusEl.textContent = 'Wireframe: ' + e.message;
-    $('drawMode').value = params.drawMode = 'solid';
-  }
-}
-
-// Make the upload time honest: bufferData returns before the GPU has
-// actually finished copying. gl.finish() waits for it.
-function gpuFinish() { renderer.gl.finish(); }
+// Settings that only change how we draw, not what we draw: no rebuild.
+const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintChunks']);
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
-  if (input.id === 'drawMode') {
-    // No need to rebuild the terrain for this, maybe just the line buffer.
-    input.addEventListener('input', async () => {
-      readParams();
-      if (params.drawMode !== 'solid' && linesBuiltFor !== builtSize) {
-        statusEl.textContent = 'Building wireframe…';
-        await nextFrame();
-        statusEl.textContent = '';
-        ensureLines();
-      }
-    });
+  if (DRAW_ONLY.has(input.id)) {
+    input.addEventListener('input', readParams);
     continue;
   }
   // 'input' fires continuously while dragging; 'change' fires on release.
@@ -126,7 +117,7 @@ for (const input of document.querySelectorAll('#panel input, #panel select')) {
     else readParams(); // just update the number labels
   });
   input.addEventListener('change', () => {
-    if (input.id === 'size' || parseInt($('size').value, 10) > LIVE_UPDATE_MAX_SIZE) regenerate();
+    if (input.type !== 'range' || parseInt($('size').value, 10) > LIVE_UPDATE_MAX_SIZE) regenerate();
   });
 }
 $('randomSeed').addEventListener('click', () => {
@@ -134,9 +125,16 @@ $('randomSeed').addEventListener('click', () => {
   regenerate();
 });
 
+// [FRUSTUM CULLING] Keyboard shortcuts for the debug toggles.
+window.addEventListener('keydown', (e) => {
+  if (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') return;
+  const toggle = { KeyF: 'freeze', KeyB: 'showBoxes' }[e.code];
+  if (toggle) { $(toggle).checked = !$(toggle).checked; readParams(); }
+});
+
 // ---- Main loop ----
 let last = performance.now();
-let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0;
+let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0, cullMs = 0;
 
 function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.1);
@@ -148,13 +146,26 @@ function frame(now) {
   const c0 = performance.now();
   camera.update(dt);
   const aspect = renderer.resize();
-  renderer.render({
-    viewProj: camera.viewProjection(aspect),
+  const viewProj = camera.viewProjection(aspect);
+
+  // [FRUSTUM CULLING] Freeze: remember the matrix once, keep using it.
+  const freeze = $('freeze').checked;
+  if (freeze && !frozenCullViewProj) frozenCullViewProj = viewProj;
+  if (!freeze) frozenCullViewProj = null;
+
+  const r = renderer.render({
+    viewProj,
+    cullViewProj: frozenCullViewProj || viewProj,
     cameraPos: camera.position,
     heightScale: params.heightScale,
     drawMode: params.drawMode,
+    culling: params.culling,
+    tintChunks: params.tintChunks,
+    showBoxes: params.showBoxes,
+    showFrustum: !!frozenCullViewProj,
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
+  cullMs = cullMs * 0.9 + r.cullMs * 0.1;
 
   const gpu = renderer.timerExt
     ? (renderer.gpuMs === null ? '…' : renderer.gpuMs.toFixed(2) + ' ms')
@@ -163,9 +174,18 @@ function frame(now) {
     `fps        ${fps.toFixed(0)}\n` +
     `gpu frame  ${gpu}\n` +
     `cpu frame  ${cpuMs.toFixed(2)} ms\n` +
+    // [CHUNKS] + [FRUSTUM CULLING] stats
+    `chunks     ${r.visibleChunks} / ${r.totalChunks} drawn\n` +
+    `draw calls ${r.drawCalls}\n` +
+    `tris drawn ${r.trianglesDrawn.toLocaleString()} (${(100 * r.visibleChunks / Math.max(r.totalChunks, 1)).toFixed(0)}%)\n` +
+    `cull time  ${cullMs.toFixed(2)} ms\n` +
     genStats;
   requestAnimationFrame(frame);
 }
 
 regenerate();
 requestAnimationFrame(frame);
+
+// Handy for experiments in the browser console, e.g.
+//   terrain.camera.position = [0, 150, 0]
+window.terrain = { camera, renderer, params };
