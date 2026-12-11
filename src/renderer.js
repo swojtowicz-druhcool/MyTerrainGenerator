@@ -623,6 +623,9 @@ void main() {
 //     map switches off where mountains block the sun.
 //   - FOAM where the water gets very shallow, along the shores.
 //
+// [WATER FIX 3] The water FLOWS downhill: waves and foam are carried along
+//   the slope (a two-phase "flow map"), instead of all drifting one way.
+//
 // [WATER FIX 2] BEFORE: the waves were added to a FLAT surface normal
 //   (0, 1, 0), everywhere. Where a river drops steeply (from one lake down
 //   to the next, or down a mountainside) the water surface is a TILTED
@@ -675,6 +678,20 @@ float terrainHeight(vec2 t) {        // bilinear heightmap, metres
 // [WATER FIX 2] Water level in metres at water-map coordinates w, bilinear.
 // channel 0 = the surface (like the vertex shader), 1 = the slope map
 // (dry land = the nearest water's level, see water.js).
+// [WATER FIX 3] Wave slopes: 3 sizes (metres) of noise, fading when < 2
+// pixels. "offset" = how far the flow has carried the pattern (metres),
+// "wind" = the old drift (still water only), "rough" = bigger waves.
+vec2 waveSlope(vec2 p, vec2 offset, float wind, float rough, float footprint) {
+  vec2 slope = vec2(0.0);
+  for (int i = 0; i < 3; i++) {
+    float wavelength = 9.0 / pow(2.6, float(i));
+    vec2 drift = wind * uTime * vec2(0.4, 0.3) * (1.0 + float(i) * 0.6);
+    float fade = 1.0 - smoothstep(0.25 * wavelength, 0.5 * wavelength, footprint);
+    slope += fade * (0.12 + 0.35 * rough) * gradientNoise((p - offset) / wavelength + drift + float(i) * 13.0).yz;
+  }
+  return slope;
+}
+
 float waterLevel(vec2 w, int channel) {
   ivec2 i = ivec2(floor(w));
   vec2 f = w - floor(w);
@@ -704,6 +721,23 @@ void main() {
   float rapids = smoothstep(0.15, 0.5, length(grad));
   vec2 downhill = length(grad) > 1e-4 ? -normalize(grad) : vec2(0.0);
 
+  // [WATER FIX 3] FLOW. BEFORE: every wave pattern drifted in the same
+  // direction (a "wind"), so on half the rivers it went uphill, and the
+  // rapids' noise was even moved the wrong way (p + v*t moves a pattern
+  // BACKWARDS; p - v*t moves it forwards).
+  // NOW: water on a slope flows downhill (faster when steeper); still water
+  // (lakes, the sea) keeps the wind drift.
+  // Pushing a pattern along a velocity that differs from place to place
+  // stretches it more and more over time. The standard "flow map" trick: two
+  // copies half a cycle apart, each pushed for one cycle then reset, and
+  // cross-faded so each resets while it's invisible (weight 0).
+  float flowing = smoothstep(0.002, 0.02, length(grad));     // ~0.1 to ~1 degree
+  vec2 velocity = downhill * flowing * (0.8 + 3.0 * rapids);  // metres per second
+  const float CYCLE = 2.0;                                    // seconds
+  float phaseA = fract(uTime / CYCLE), phaseB = fract(uTime / CYCLE + 0.5);
+  float weightA = 1.0 - abs(2.0 * phaseA - 1.0);              // 0 at the reset, 1 halfway
+  vec2 offsetA = velocity * phaseA * CYCLE, offsetB = velocity * phaseB * CYCLE + vec2(37.0, 11.0);
+
   // Metres of water here. The terrain mesh (LOD, detail noise) isn't exactly
   // this bilinear heightmap, so near the shore this can be a bit off, even
   // negative. So it only sets how see-through the water is; whether water is
@@ -714,14 +748,10 @@ void main() {
   // --- Waves: moving noise slopes, 3 sizes (metres), fading when < 2 pixels ---
   vec2 p = vWorldPos.xz;
   float footprint = max(length(dFdx(p)), length(dFdy(p)));   // metres per pixel
-  vec2 slope = vec2(0.0);
-  for (int i = 0; i < 3; i++) {
-    float wavelength = 9.0 / pow(2.6, float(i));
-    vec2 drift = uTime * vec2(0.4, 0.3) * (1.0 + float(i) * 0.6);
-    drift += uTime * downhill * rapids * 1.5 / wavelength; // [WATER FIX 2] rapids flow downhill
-    float fade = 1.0 - smoothstep(0.25 * wavelength, 0.5 * wavelength, footprint);
-    slope += fade * (0.12 + 0.35 * rapids) * gradientNoise(p / wavelength + drift + float(i) * 13.0).yz; // [WATER FIX 2] rougher
-  }
+  // [WATER FIX 3] The wave loop moved into waveSlope(), called for both copies.
+  float wind = 1.0 - flowing;
+  vec2 slope = mix(waveSlope(p, offsetB, wind, rapids, footprint),
+                   waveSlope(p, offsetA, wind, rapids, footprint), weightA);
   // [WATER FIX 2] BEFORE: vec3(-slope.x, 1.0, -slope.y), a flat surface + waves.
   // NOW the surface's own slope is added: tilted water reflects as tilted.
   slope += grad;
@@ -758,8 +788,11 @@ void main() {
 
   // --- [WATER FIX 2] White water where it's steep: churning foam, opaque ---
   float fine = 1.0 - smoothstep(0.1, 0.4, footprint);  // the small swirls fade out far away
-  float churn = smoothstep(-0.3, 0.4, gradientNoise(p * 0.35 + uTime * downhill * 1.2).x
-                                    + 0.5 * fine * gradientNoise(p * 1.1 + uTime * downhill * 2.5).x);
+  // [WATER FIX 3] Carried by the flow like the waves (same two copies).
+  vec2 pa = p - offsetA, pb = p - offsetB;
+  float churnA = gradientNoise(pa * 0.35).x + 0.5 * fine * gradientNoise(pa * 1.1).x;
+  float churnB = gradientNoise(pb * 0.35).x + 0.5 * fine * gradientNoise(pb * 1.1).x;
+  float churn = smoothstep(-0.3, 0.4, mix(churnB, churnA, weightA));
   float white = rapids * mix(0.55, 1.0, churn);
   vec3 foamLight = uAtmosphere ? uSunColor * sun * max(uSunDir.y, 0.0) + skyAmbient() * 0.8
                                : vec3(1.0, 0.95, 0.85) * sun * max(uSunDir.y, 0.0) + vec3(0.3, 0.35, 0.45);

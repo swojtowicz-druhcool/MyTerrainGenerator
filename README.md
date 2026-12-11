@@ -197,6 +197,19 @@ A second fix (tagged **`[WATER FIX 2]`**) for slanted "walls" of water:
   the *nearest* water's level, so shores stay flat), tilts the normal with it,
   and turns steep water into foamy rapids flowing downhill.
 
+And a third (**`[WATER FIX 3]`**), because rivers seemed to flow uphill:
+
+* The waves all drifted one way (a "wind"), and the rapids' noise was moved
+  backwards: `noise(p + v·t)` moves a pattern *against* `v`; `noise(p − v·t)`
+  moves it along `v`. Now water on a slope **flows downhill**, faster when
+  steeper, and only still water drifts with the wind. A pattern pushed along a
+  velocity that changes from place to place gets stretched more and more, so it
+  uses the classic **two-phase flow map**: two copies half a cycle apart, each
+  reset while its weight is zero.
+* River levels now only go **down** along the river (rivers crossing a small
+  hollow used to climb out of it); where the ground is in the way, the channel
+  is cut deeper.
+
 The fragment shader does:
 
 * **depth** = surface minus the heightmap below, so shallow water is clear and

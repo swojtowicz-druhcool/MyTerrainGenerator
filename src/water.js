@@ -207,14 +207,35 @@ export function buildWater(heightfield, options = {}) {
   // SECOND flood, of the carved terrain with the river water in it (step 3b).
   // A lake then spills exactly at the surface of the river that leaves it.
   const threshold = o.riverThreshold * cells;          // in cells of land drained
+  const isRiver = (c) => flow[c] >= threshold && !firstLakes[c]; // in a lake: the lake covers it
+  const riverDepthAt = (c) => o.riverDepth * Math.min(Math.pow(flow[c] / threshold, 0.25), 3);
+
+  // [WATER FIX 3] Water levels that only go DOWN along the river.
+  // BEFORE: level = its own ground - a bit. But a river can flow through a
+  // small hollow (too small to be a lake) and climb out of it: there its
+  // level went UP downstream, and the waves flowed uphill.
+  // NOW: walk the rivers from the sources down (the reverse flood order:
+  // every cell comes before the cell it drains into) and never let a
+  // cell's level be higher than the level upstream of it. Where the ground
+  // is higher than that, the channel is cut deeper (below).
+  const riverLevel = new Float32Array(cells).fill(Infinity);
+  for (let c = 0; c < cells; c++) if (isRiver(c)) riverLevel[c] = terrain[c] - riverDepthAt(c) * 0.2;
+  for (let k = cells - 1; k >= 0; k--) {
+    const c = order[k], r = receiver[c];
+    if (r >= 0 && isRiver(c) && isRiver(r)) riverLevel[r] = Math.min(riverLevel[r], riverLevel[c]);
+  }
+
   for (let c = 0; c < cells; c++) {
-    if (flow[c] < threshold || firstLakes[c]) continue; // in a lake: the lake covers it
+    if (!isRiver(c)) continue;
     riverCells++;
     // Bigger rivers: wider (radius in cells) and deeper.
     const strength = Math.sqrt(flow[c] / threshold);   // 1 at the threshold
     const radius = Math.min(1.2 + 0.8 * strength, 8);
-    const depth = o.riverDepth * Math.min(Math.sqrt(strength), 3);
-    const level = terrain[c] - depth * 0.2;            // the water stays inside its banks
+    const depth = riverDepthAt(c);                      // (same formula as before)
+    const level = riverLevel[c];                        // [WATER FIX 3] was terrain[c] - depth * 0.2
+    // [WATER FIX 3] The channel bottom stays 0.8 * depth below the water,
+    // even where the level had to stay lower than the ground.
+    const cut = terrain[c] - level + depth * 0.8;      // = depth, unless climbing out of a hollow
     const cx = c % W, cz = (c / W) | 0, r = Math.ceil(radius);
     for (let dz = -r; dz <= r; dz++) {
       for (let dx = -r; dx <= r; dx++) {
@@ -223,7 +244,7 @@ export function buildWater(heightfield, options = {}) {
         const d = Math.hypot(dx, dz) / radius;
         if (d >= 1) continue;
         const n = nz * W + nx;
-        carve[n] = Math.max(carve[n], depth * (1 - d * d)); // round channel profile
+        carve[n] = Math.max(carve[n], cut * (1 - d * d)); // round channel profile ([WATER FIX 3] was depth)
         // Water level from the NEAREST river cell (not the highest: on a
         // steep river, an upstream cell's level would flood the banks here).
         // ... and never above this cell's own (uncarved) ground: on a
