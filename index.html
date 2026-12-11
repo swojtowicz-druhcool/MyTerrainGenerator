@@ -11,7 +11,7 @@
     canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: grab; }
     canvas:active { cursor: grabbing; }
     #panel {
-      position: absolute; top: 10px; left: 10px; width: 270px;
+      position: absolute; top: 10px; left: 10px; width: 270px; max-height: calc(100vh - 44px); overflow-y: auto;
       background: rgba(20, 22, 28, 0.85); border-radius: 8px; padding: 10px 12px;
     }
     #panel h1 { font-size: 14px; margin: 0 0 8px; }
@@ -21,6 +21,10 @@
     #panel select, #panel input[type=number] { width: 100%; box-sizing: border-box; }
     #panel button { width: 100%; margin-top: 8px; padding: 5px; }
     #stats { margin-top: 8px; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre; color: #9fd; }
+    #panel h2 { font-size: 13px; margin: 12px 0 4px; padding-top: 8px; border-top: 1px solid #444; }
+    #panel label.check { display: flex; gap: 6px; }
+    kbd { font-size: 11px; color: #aaa; border: 1px solid #555; border-radius: 3px; padding: 0 3px; }
+    .inactive { opacity: 0.35; pointer-events: none; } /* [CDLOD] other mode's controls */
     #status { margin-top: 8px; color: #fc6; }
     #status:empty { display: none; }
     #help { margin-top: 8px; color: #aaa; font-size: 12px; line-height: 1.4; }
@@ -30,7 +34,7 @@
   <canvas id="gl"></canvas>
 
   <div id="panel">
-    <h1>Heightfield terrain (brute force)</h1>
+    <h1>Heightfield terrain: CDLOD + water</h1>
 
     <label>Grid size
       <select id="size">
@@ -39,17 +43,30 @@
         <option value="257" selected>257 × 257</option>
         <option value="513">513 × 513</option>
         <option value="1025">1025 × 1025</option>
-        <option value="2049">2049 × 2049 (8M tris, ~200 MB)</option>
-        <option value="4097">4097 × 4097 (33M tris, ~800 MB)</option>
+        <option value="2049">2049 × 2049 (8M tris, ~20 MB)</option>
+        <option value="4097">4097 × 4097 (33M tris, ~70 MB)</option>
+        <option value="8193">8193 × 8193 (134M tris, ~270 MB, slow to generate)</option>
+      </select><span></span>
+    </label>
+    <!-- [WORLD SIZE] -->
+    <label>World size
+      <select id="worldSize">
+        <option value="1024" selected>1 km</option>
+        <option value="2048">2 km</option>
+        <option value="4096">4 km</option>
+        <option value="8192">8 km</option>
+        <option value="16384">16 km</option>
+        <option value="32768">32 km</option>
+        <option value="65536">64 km</option>
       </select><span></span>
     </label>
     <label>Seed <input id="seed" type="number" value="1337"><span></span></label>
-    <label>Frequency <input id="frequency" type="range" min="0.5" max="12" step="0.1" value="3"><output></output></label>
+    <label>Hills / km <input id="frequency" type="range" min="0.05" max="12" step="0.05" value="3"><output></output></label>
     <label>Octaves <input id="octaves" type="range" min="1" max="10" step="1" value="6"><output></output></label>
     <label>Persistence <input id="persistence" type="range" min="0.2" max="0.8" step="0.01" value="0.5"><output></output></label>
     <label>Lacunarity <input id="lacunarity" type="range" min="1.5" max="3" step="0.05" value="2"><output></output></label>
     <label>Exponent <input id="exponent" type="range" min="0.5" max="4" step="0.05" value="1.6"><output></output></label>
-    <label>Height <input id="heightScale" type="range" min="0" max="600" step="5" value="220"><output></output></label>
+    <label>Height (m) <input id="heightScale" type="range" min="0" max="4000" step="10" value="220"><output></output></label>
     <label>Draw mode
       <select id="drawMode">
         <option value="solid">Solid</option>
@@ -59,11 +76,171 @@
     </label>
     <button id="randomSeed">Random seed</button>
 
+    <!-- [WATER] sea, lakes, rivers -->
+    <h2>Water</h2>
+    <label class="check"><input id="water" type="checkbox" checked> Water <kbd>O</kbd></label>
+    <label>Sea level (% of height) <input id="seaLevel" type="range" min="0" max="60" step="0.5" value="5"><output></output></label>
+    <label class="check"><input id="lakes" type="checkbox" checked> Lakes</label>
+    <label>River catchment (%) <input id="riverCatchment" type="range" min="0.05" max="3" step="0.05" value="0.3"><output></output></label>
+
+    <!-- [EROSION] water droplets carve the heightfield before it's drawn -->
+    <h2>Erosion</h2>
+    <label class="check"><input id="erosion" type="checkbox" checked> Hydraulic erosion <kbd>R</kbd></label>
+    <label>Rain (drops / texel) <input id="erosionDensity" type="range" min="0.05" max="3" step="0.05" value="0.5"><output></output></label>
+    <label>Erosion + water grid
+      <select id="erosionResolution">
+        <option value="257">257 × 257 (fast, broad)</option>
+        <option value="513" selected>513 × 513</option>
+        <option value="1025">1025 × 1025 (slow, fine)</option>
+      </select><span></span>
+    </label>
+
+    <!-- [CHUNKS] + [FRUSTUM CULLING] controls -->
+    <h2>Chunks &amp; culling</h2>
+    <label>Chunk / patch
+      <select id="chunkQuads">
+        <option value="16">16 × 16 quads</option>
+        <option value="32">32 × 32 quads</option>
+        <option value="64" selected>64 × 64 quads</option>
+        <option value="128">128 × 128 quads</option>
+      </select><span></span>
+    </label>
+    <label class="check"><input id="culling" type="checkbox" checked> Frustum culling</label>
+    <label class="check"><input id="freeze" type="checkbox"> Freeze culling camera <kbd>F</kbd></label>
+    <label class="check"><input id="showBoxes" type="checkbox"> Show chunk boxes <kbd>B</kbd></label>
+    <!-- [GEOMIPMAPPING] tint got a third option: colour by detail level -->
+    <label>Tint
+      <select id="tintMode">
+        <option value="none">None</option>
+        <option value="chunks">Chunks</option>
+        <option value="lod">LOD level</option>
+        <option value="materials">Materials (splat weights)</option> <!-- [TEXTURE SPLATTING] -->
+        <option value="erosion">Erosion (flow + sediment)</option> <!-- [EROSION] -->
+      </select><span></span>
+    </label>
+
+    <!-- [CDLOD] LOD mode: CDLOD or the previous step's GeoMipMapping -->
+    <h2>Level of detail</h2>
+    <label>LOD mode
+      <select id="lodMode">
+        <option value="cdlod" selected>CDLOD (quadtree + morph)</option>
+        <option value="geomipmapping">GeoMipMapping (chunks)</option>
+      </select><span></span>
+    </label>
+
+    <!-- [CDLOD] controls -->
+    <div data-mode="cdlod">
+      <label>LOD distance <input id="lodDistance" type="range" min="3" max="16" step="0.5" value="4"><output></output></label>
+      <label class="check"><input id="morph" type="checkbox" checked> Geomorphing <kbd>M</kbd></label>
+    </div>
+
+    <!-- [GEOMIPMAPPING] controls -->
+    <div data-mode="geomipmapping">
+      <label class="check"><input id="lod" type="checkbox" checked> Level of detail <kbd>L</kbd></label>
+      <label>Max error px <input id="maxPixelError" type="range" min="0.25" max="32" step="0.25" value="2"><output></output></label>
+      <label class="check"><input id="stitch" type="checkbox" checked> Fix cracks (stitching) <kbd>C</kbd></label>
+    </div>
+
+    <!-- [NORMAL MAP] per-pixel lighting from a slope texture -->
+    <h2>Lighting</h2>
+    <label class="check"><input id="normalMap" type="checkbox" checked> Normal map <kbd>N</kbd></label>
+
+    <!-- [DETAIL NOISE] noise below the heightmap's resolution (CDLOD only) -->
+    <h2>Detail noise</h2>
+    <div data-mode="cdlod">
+      <label class="check"><input id="detail" type="checkbox" checked> Detail noise <kbd>G</kbd></label>
+      <label>Detail levels <input id="detailLevels" type="range" min="0" max="4" step="1" value="3"><output></output></label>
+      <label>Strength (× grid step) <input id="detailStrength" type="range" min="0" max="2" step="0.05" value="0.5"><output></output></label>
+    </div>
+
+    <!-- [TEXTURE SPLATTING] tiling material textures blended per pixel -->
+    <h2>Texture splatting</h2>
+    <label class="check"><input id="splat" type="checkbox" checked> Textures <kbd>T</kbd></label>
+    <label>Texture size (m) <input id="texScale" type="range" min="1" max="32" step="0.5" value="6"><output></output></label>
+    <label class="check"><input id="triplanar" type="checkbox" checked> Triplanar (cliffs)</label>
+    <label class="check"><input id="heightBlend" type="checkbox" checked> Height blending</label>
+
+    <!-- [SHADOWS] sun direction + shadow map -->
+    <h2>Sun &amp; shadows</h2>
+    <!-- [DAY/NIGHT] the clock moves the sun (and moon, stars) -->
+    <label class="check"><input id="clock" type="checkbox" checked> Day/night clock <kbd>Y</kbd></label>
+    <label>Time of day <input id="timeOfDay" type="range" min="0" max="24" step="0.05" value="16"><output></output></label>
+    <label>Day length (min, 0 = stop) <input id="dayLength" type="range" min="0" max="30" step="0.5" value="6"><output></output></label>
+    <label>Latitude (°) <input id="latitude" type="range" min="-80" max="80" step="1" value="45"><output></output></label>
+    <label>Season
+      <select id="dayOfYear">
+        <option value="80">Spring equinox</option>
+        <option value="172" selected>Summer solstice</option>
+        <option value="266">Autumn equinox</option>
+        <option value="355">Winter solstice</option>
+      </select>
+    </label>
+    <label>Moon phase (0.5 = full) <input id="moonPhase" type="range" min="0" max="1" step="0.01" value="0.45"><output></output></label>
+    <label class="check"><input id="shadows" type="checkbox" checked> Shadows <kbd>H</kbd></label>
+    <label>Sun elevation (°) <input id="sunElevation" type="range" min="1" max="90" step="0.5" value="20"><output></output></label>
+    <label>Sun azimuth (°) <input id="sunAzimuth" type="range" min="0" max="360" step="1" value="31"><output></output></label>
+    <label>Softness <input id="shadowSoftness" type="range" min="0.002" max="0.1" step="0.002" value="0.02"><output></output></label>
+
+    <!-- [ATMOSPHERE] sky, sunlight colour, aerial perspective -->
+    <h2>Atmosphere</h2>
+    <label class="check"><input id="atmosphere" type="checkbox" checked> Atmospheric scattering <kbd>K</kbd></label>
+    <label>Visibility (km, haze) <input id="visibility" type="range" min="1" max="200" step="1" value="40"><output></output></label>
+
+    <!-- [CLOUDS] ray-marched volumetric clouds -->
+    <h2>Clouds</h2>
+    <label class="check"><input id="clouds" type="checkbox" checked> Clouds <kbd>U</kbd></label>
+    <label>Coverage <input id="cloudCoverage" type="range" min="0" max="1" step="0.01" value="0.45"><output></output></label>
+    <label>Cloud base (m) <input id="cloudBase" type="range" min="200" max="6000" step="50" value="1500"><output></output></label>
+    <label>Thickness (m) <input id="cloudThickness" type="range" min="200" max="4000" step="50" value="1200"><output></output></label>
+    <label>Cloud size (m) <input id="cloudSize" type="range" min="1000" max="20000" step="250" value="5000"><output></output></label>
+    <label>Density <input id="cloudDensity" type="range" min="0.002" max="0.1" step="0.002" value="0.03"><output></output></label>
+    <label>Wind (m/s) <input id="cloudWind" type="range" min="0" max="60" step="1" value="10"><output></output></label>
+    <label>Cloud resolution
+      <select id="cloudResolution">
+        <option value="1">Full</option>
+        <option value="0.5" selected>Half</option>
+        <option value="0.25">Quarter (fast)</option>
+      </select>
+    </label>
+
+    <!-- [WEATHER] presets, rain/snow, wet ground, snow cover, lightning -->
+    <h2>Weather</h2>
+    <label>Weather <kbd>X</kbd>
+      <select id="weatherPreset">
+        <option value="clear">Clear</option>
+        <option value="fair" selected>Fair</option>
+        <option value="overcast">Overcast</option>
+        <option value="rain">Rain</option>
+        <option value="storm">Thunderstorm</option>
+        <option value="snow">Snow</option>
+        <option value="fog">Fog</option>
+      </select>
+    </label>
+    <label>Change over (s) <input id="weatherChange" type="range" min="0" max="60" step="1" value="10"><output></output></label>
+    <label>Precipitation <input id="precipitation" type="range" min="0" max="1" step="0.01" value="0"><output></output></label>
+    <label class="check"><input id="snowing" type="checkbox"> Snow instead of rain</label>
+    <label class="check"><input id="lightning" type="checkbox"> Lightning</label>
+    <label>Wet ground <input id="wetness" type="range" min="0" max="1" step="0.01" value="0"><output></output></label>
+    <label>Snow cover <input id="snowCover" type="range" min="0" max="1" step="0.01" value="0"><output></output></label>
+
     <div id="status"></div>
     <div id="stats"></div>
     <div id="help">
-      Drag: look around · WASD: move · Q/E: down/up · Shift: fast<br>
-      fps is capped by vsync; <b>gpu frame</b> is the real cost.
+      Drag: look around · WASD: move · Q/E: down/up · Shift: fast · Wheel: speed<br>
+      fps is capped by vsync; <b>gpu frame</b> is the real cost.<br>
+      Try: show boxes, freeze, then fly out (S, E) to see what was culled.<br>
+      LOD: tint by LOD level + wireframe, freeze, fly out to see the rings.<br>
+      CDLOD: turn off morphing (M) and fly slowly to see popping return.<br>
+      Normal map: wireframe + fly high, toggle N: coarse triangles, full-detail lighting.<br>
+      Detail: 16 km world, fly low (Q), toggle G; wireframe shows the extra levels.<br>
+      Splatting: fly close to a cliff, toggle Triplanar; Tint: Materials shows the weights.<br>
+      Shadows: drag Sun elevation down to 3° for long evening shadows.<br>
+      Erosion: toggle R with a low sun; Tint: Erosion shows where water ran.<br>
+      Water: drag Sea level; fly low over a lake towards the sun for glints.<br>
+      Atmosphere: 32 km world, Sun elevation 3°, toggle K; drop Visibility for haze.<br>
+      Clouds: Height 1500 m and Cloud base 1000 m, fly up through them (E); toggle U.<br>
+      Day/night: drag Time of day to 21:00 for dusk, 23:00 for moonlight and stars; Y stops the clock.<br>
+      Weather: X cycles presets; Rain, wait for puddles, fly low; Snow, watch the snow line come down.
     </div>
   </div>
 

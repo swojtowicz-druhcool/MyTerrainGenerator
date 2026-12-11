@@ -7,7 +7,12 @@ export class FlyCamera {
     this.position = [0, 520, 980];
     this.yaw = 0;       // radians, 0 = looking towards -Z
     this.pitch = -0.5;  // radians, negative = looking down
-    this.speed = 150;   // world units per second
+    // [WORLD SIZE] Speed, near and far planes now depend on the world size
+    // (see setWorldSize). Units are metres.
+    this.worldSize = 1024;
+    this.fovY = 60 * Math.PI / 180; // [GEOMIPMAPPING] LOD selection needs the field of view too
+    this.speed = 150;   // metres per second
+    this.speedMultiplier = 1; // mouse wheel changes this
     this.keys = new Set();
 
     window.addEventListener('keydown', (e) => {
@@ -24,6 +29,13 @@ export class FlyCamera {
       canvas.setPointerCapture(e.pointerId);
     });
     canvas.addEventListener('pointerup', () => { dragging = false; });
+
+    // [WORLD SIZE] Mouse wheel: fly faster/slower (big worlds need it).
+    canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      this.speedMultiplier *= e.deltaY < 0 ? 1.25 : 0.8;
+      this.speedMultiplier = Math.min(Math.max(this.speedMultiplier, 0.05), 50);
+    }, { passive: false });
     canvas.addEventListener('pointermove', (e) => {
       if (!dragging) return;
       this.yaw += (e.clientX - lastX) * 0.004;
@@ -31,6 +43,15 @@ export class FlyCamera {
       this.pitch = Math.max(-1.5, Math.min(1.5, this.pitch));
       lastX = e.clientX; lastY = e.clientY;
     });
+  }
+
+  // [WORLD SIZE] Called when the world size changes. Scales the camera's
+  // position with the world, so you keep the same view of a bigger terrain.
+  setWorldSize(worldSize) {
+    const k = worldSize / this.worldSize;
+    for (let i = 0; i < 3; i++) this.position[i] *= k;
+    this.worldSize = worldSize;
+    this.speed = worldSize * 0.1; // cross the world in ~10 s (at 1x)
   }
 
   forward() {
@@ -41,7 +62,7 @@ export class FlyCamera {
   update(dt) {
     const f = this.forward();
     const right = [Math.cos(this.yaw), 0, Math.sin(this.yaw)];
-    let speed = this.speed * (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') ? 4 : 1);
+    let speed = this.speed * this.speedMultiplier * (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') ? 4 : 1);
     const move = [0, 0, 0];
     const add = (v, s) => { move[0] += v[0] * s; move[1] += v[1] * s; move[2] += v[2] * s; };
 
@@ -59,7 +80,16 @@ export class FlyCamera {
     const f = this.forward();
     const p = this.position;
     const view = lookAt(p, [p[0] + f[0], p[1] + f[1], p[2] + f[2]], [0, 1, 0]);
-    const proj = perspective(60 * Math.PI / 180, aspect, 1, 20000);
+    // [FRUSTUM CULLING] The far plane is now part of culling: chunks beyond
+    // it are skipped. Was 20000 (effectively "never").
+    // [WORLD SIZE] Was a fixed 4000; now 4x the world size, so the whole world
+    // fits from nearby. The near plane grows with it: the depth buffer has
+    // limited precision, spread between near and far, and a far/near ratio
+    // that is too large makes distant hills flicker through each other
+    // ("z-fighting").
+    const far = this.worldSize * 4;
+    const near = far / 20000;
+    const proj = perspective(this.fovY, aspect, near, far);
     return multiply(proj, view);
   }
 }

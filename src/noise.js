@@ -7,7 +7,8 @@
 
 // Small deterministic random number generator, so the same seed always
 // produces the same terrain. (Math.random() can't be seeded.)
-function mulberry32(seed) {
+// [EROSION] exported: erosion.js scatters its droplets with it.
+export function mulberry32(seed) {
   return function () {
     seed |= 0;
     seed = (seed + 0x6d2b79f5) | 0;
@@ -18,17 +19,20 @@ function mulberry32(seed) {
 }
 
 export function createPerlin2D(seed) {
-  const rand = mulberry32(seed);
-
-  // A shuffled table of 0..255, doubled so we can index perm[i + 1] without wrapping.
-  const p = new Uint8Array(256);
-  for (let i = 0; i < 256; i++) p[i] = i;
-  for (let i = 255; i > 0; i--) {
-    const j = Math.floor(rand() * (i + 1));
-    [p[i], p[j]] = [p[j], p[i]];
+  // [WORLD SIZE] BEFORE: classic Perlin used a shuffled table of 256 entries
+  //   (perm[]) to pick each lattice point's gradient. That means the noise
+  //   REPEATS every 256 lattice cells. Fine for a 1 km world with 3 hills/km,
+  //   but a 64 km world has ~200 cells per octave and higher octaves wrap
+  //   many times: you'd start seeing the same mountains tile.
+  // NOW: an integer hash of (x, y, seed) picks the gradient. No table, no
+  //   repetition (until 2^32 cells), same smooth noise.
+  const seedHash = Math.floor(mulberry32(seed)() * 4294967296) | 0;
+  function hash(x, y) {
+    let h = seedHash ^ Math.imul(x, 0x27d4eb2d) ^ Math.imul(y, 0x165667b1);
+    h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
+    h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+    return h ^ (h >>> 16);
   }
-  const perm = new Uint8Array(512);
-  for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
 
   // 8 gradient directions to pick from at each lattice point.
   const GX = [1, -1, 1, -1, 1, -1, 0, 0];
@@ -50,13 +54,13 @@ export function createPerlin2D(seed) {
     const xi = Math.floor(x), yi = Math.floor(y);
     // Where in the cell (0..1)?
     const xf = x - xi, yf = y - yi;
-    const X = xi & 255, Y = yi & 255;
 
     // Hash the 4 corners to pick their gradients.
-    const aa = perm[perm[X] + Y];
-    const ab = perm[perm[X] + Y + 1];
-    const ba = perm[perm[X + 1] + Y];
-    const bb = perm[perm[X + 1] + Y + 1];
+    // [WORLD SIZE] was perm[perm[X] + Y] with X, Y wrapped to 0..255.
+    const aa = hash(xi, yi);
+    const ab = hash(xi, yi + 1);
+    const ba = hash(xi + 1, yi);
+    const bb = hash(xi + 1, yi + 1);
 
     // Dot each corner's gradient with the vector from that corner to our point.
     const n00 = grad(aa, xf, yf);

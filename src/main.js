@@ -1,11 +1,55 @@
-// Wires everything together: UI -> heightfield -> mesh -> GPU -> screen.
+// Wires everything together: UI -> heightfield -> chunks -> GPU -> screen.
 
 import { generateHeightfield } from './heightfield.js';
-import { buildTerrainMesh, buildLineIndices } from './mesh.js';
+import { buildChunkedTerrain } from './mesh.js'; // [CHUNKS] was buildTerrainMesh
 import { TerrainRenderer } from './renderer.js';
 import { FlyCamera } from './camera.js';
+import { buildSlopeMap } from './normalmap.js'; // [NORMAL MAP]
+import { buildMaterialTextures } from './materials.js'; // [TEXTURE SPLATTING]
+import { erodeHeightfield } from './erosion.js'; // [EROSION]
+import { buildWater } from './water.js'; // [WATER]
+import { buildCloudNoise } from './clouds.js'; // [CLOUDS]
+import { celestial, anglesOf } from './daynight.js'; // [DAY/NIGHT]
+import { Weather, WEATHER_SLIDERS } from './weather.js'; // [WEATHER]
 
-const WORLD_SIZE = 1024; // the terrain is always 1024 x 1024 world units wide
+// =============================================================================
+// [WEATHER] What changed in this file
+// BEFORE: no weather.
+// NOW: a Weather section in the panel. Picking a preset (or X to cycle)
+//   starts a TRANSITION: every frame, weather.update() returns the blended
+//   values, which are written into the sliders (so you see them move) and
+//   into params. Wet ground and snow cover build up by themselves (their
+//   sliders move; drag them to set them). weather.frame() gives the
+//   renderer this frame's weather. Everything is instant (DRAW_ONLY).
+// =============================================================================
+//
+// =============================================================================
+// [DAY/NIGHT] What changed in this file
+// BEFORE: the sun came from the two sliders (elevation, azimuth).
+// NOW: with the CLOCK on, the time of day advances every frame (a whole day
+//   takes "Day length" minutes) and daynight.js turns time, latitude and
+//   season into the sun's and moon's directions and the stars' rotation,
+//   passed to renderer.render(). The sun sliders then just SHOW where the
+//   sun is. Y toggles the clock.
+// =============================================================================
+//
+// =============================================================================
+// [CLOUDS] What changed in this file
+// BEFORE: no clouds.
+// NOW: the 3D cloud noise is built once at startup (like the materials), and
+//   a Clouds section in the panel: all instant (uniforms), passed to
+//   renderer.render(). U toggles them. The stats show the cloud image size.
+// =============================================================================
+//
+// =============================================================================
+// [ATMOSPHERE] What changed in this file
+// BEFORE: nothing about the sky; the renderer used a fixed fog colour.
+// NOW: two new panel settings, both instant (DRAW_ONLY, just uniforms and
+//   a small sky texture): "Atmospheric scattering" (K) and Visibility (km of
+//   haze), passed to renderer.render(). The stats show how often the sky
+//   texture was rebuilt (it only is when the sun, haze or camera height change).
+// =============================================================================
+
 
 // Above this grid size a rebuild takes seconds, so sliders only rebuild when
 // you let go of them instead of on every tick of the drag.
@@ -18,16 +62,61 @@ const statusEl = document.getElementById('status');
 const renderer = new TerrainRenderer(canvas);
 const camera = new FlyCamera(canvas);
 
+// [GPU HEIGHTMAP] The heightmap is one texture, so the grid can't be bigger
+// than the GPU's largest texture. Grey out sizes it can't handle.
+{
+  const maxTextureSize = renderer.gl.getParameter(renderer.gl.MAX_TEXTURE_SIZE);
+  for (const option of document.querySelectorAll('#size option')) {
+    if (parseInt(option.value, 10) > maxTextureSize) {
+      option.disabled = true;
+      option.textContent += ` (GPU max ${maxTextureSize})`;
+    }
+  }
+}
+
+// [TEXTURE SPLATTING] Make the material textures once: they don't depend on
+// the terrain, they just tile across it.
+const materialsStart = performance.now();
+const materialBytes = renderer.uploadMaterials(buildMaterialTextures(256));
+const materialsMs = performance.now() - materialsStart;
+// [CLOUDS] The cloud noise, once.
+const cloudStart = performance.now();
+const cloudNoiseBytes = renderer.uploadCloudNoise(buildCloudNoise());
+const cloudNoiseMs = performance.now() - cloudStart;
+
 // ---- UI ----
 const $ = (id) => document.getElementById(id);
 const params = {};
 let genStats = '';
-let builtSize = 0;       // grid size of the mesh currently on the GPU
-let linesBuiltFor = 0;   // grid size the wireframe index buffer was built for
+let totalTriangles = 1; // [GEOMIPMAPPING] full-detail count, for the "% drawn" stat
 let busy = false, pending = false;
+let lastGoodSize = 0;
+
+// [FRUSTUM CULLING] When "freeze" is on, culling keeps using the camera
+// matrix from the moment you froze it, while you fly somewhere else to look.
+let frozenCullViewProj = null;
+
+// The heightfield only depends on the noise settings. Changing height scale
+// or [CHUNKS] chunk size only needs the mesh rebuilt, so we keep the last one.
+let cachedHeightfield = null, cachedKey = '';
+// [EROSION] Two levels of cache now:
+//   rawHeightfield   the noise only (slow to make at big sizes)
+//   cachedHeightfield the one we draw: raw + erosion (or raw itself if off)
+// so changing erosion settings re-erodes without re-generating the noise.
+let rawHeightfield = null, rawKey = '';
+let erosionMs = 0, erosionInfo = '';
+// [WATER] A third level: raw -> eroded -> with river channels carved
+// (cachedHeightfield, the one we draw). Water settings re-run only this step.
+let erodedHeightfield = null, erodedKey = '';
+let waterResult = null, waterMs = 0, waterInfo = '';
+// [NORMAL MAP] The slope map depends only on the heightfield (not on the
+// Height slider: slopes are stored in 0..1 units and scaled in the shader),
+// so we only rebuild and re-upload it when the heightfield changes.
+let slopeMapKey = '', slopeMapMs = 0, slopeMapBytes = 0;
 
 function readParams() {
   params.size = parseInt($('size').value, 10);
+  params.worldSize = parseInt($('worldSize').value, 10); // [WORLD SIZE] was the WORLD_SIZE constant (1024)
   params.seed = parseInt($('seed').value, 10) || 0;
   params.frequency = parseFloat($('frequency').value);
   params.octaves = parseInt($('octaves').value, 10);
@@ -36,11 +125,82 @@ function readParams() {
   params.exponent = parseFloat($('exponent').value);
   params.heightScale = parseFloat($('heightScale').value);
   params.drawMode = $('drawMode').value;
+  // [CHUNKS] + [FRUSTUM CULLING] options
+  params.chunkQuads = parseInt($('chunkQuads').value, 10);
+  params.culling = $('culling').checked;
+  params.showBoxes = $('showBoxes').checked;
+  params.tintMode = $('tintMode').value; // [GEOMIPMAPPING] was the tintChunks checkbox
+  // [GEOMIPMAPPING] options
+  params.lod = $('lod').checked;
+  params.maxPixelError = parseFloat($('maxPixelError').value);
+  params.stitch = $('stitch').checked;
+  // [CDLOD] options
+  params.lodMode = $('lodMode').value;
+  params.lodDistance = parseFloat($('lodDistance').value);
+  params.morph = $('morph').checked;
+  params.normalMap = $('normalMap').checked; // [NORMAL MAP]
+  // [DETAIL NOISE]
+  params.detail = $('detail').checked;
+  params.detailLevels = parseInt($('detailLevels').value, 10);
+  params.detailStrength = parseFloat($('detailStrength').value);
+  // [TEXTURE SPLATTING]
+  params.splat = $('splat').checked;
+  params.texScale = parseFloat($('texScale').value);
+  params.triplanar = $('triplanar').checked;
+  params.heightBlend = $('heightBlend').checked;
+  // [SHADOWS]
+  params.shadows = $('shadows').checked;
+  params.sunElevation = parseFloat($('sunElevation').value);
+  params.sunAzimuth = parseFloat($('sunAzimuth').value);
+  params.shadowSoftness = parseFloat($('shadowSoftness').value);
+  // [ATMOSPHERE]
+  params.atmosphere = $('atmosphere').checked;
+  params.visibility = parseFloat($('visibility').value);
+  // [DAY/NIGHT]
+  params.clock = $('clock').checked;
+  params.dayLength = parseFloat($('dayLength').value);
+  params.latitude = parseFloat($('latitude').value);
+  params.dayOfYear = parseInt($('dayOfYear').value, 10);
+  params.moonPhase = parseFloat($('moonPhase').value);
+  $('sunElevation').disabled = $('sunAzimuth').disabled = params.clock;
+  // [CLOUDS]
+  params.clouds = $('clouds').checked;
+  for (const id of ['cloudCoverage', 'cloudBase', 'cloudThickness', 'cloudSize', 'cloudDensity', 'cloudWind', 'cloudResolution']) {
+    params[id] = parseFloat($(id).value);
+  }
+  // [WEATHER]
+  params.precipitation = parseFloat($('precipitation').value);
+  params.snowing = $('snowing').checked;
+  params.lightning = $('lightning').checked;
+  params.weatherChange = parseFloat($('weatherChange').value);
+  // [EROSION]
+  params.erosion = $('erosion').checked;
+  params.erosionDensity = parseFloat($('erosionDensity').value);
+  params.erosionResolution = parseInt($('erosionResolution').value, 10);
+  // [WATER]
+  params.water = $('water').checked;
+  params.lakes = $('lakes').checked;
+  params.riverCatchment = parseFloat($('riverCatchment').value);
+  params.seaLevel = parseFloat($('seaLevel').value) / 100; // % of Height -> 0..1
+  // Grey out the controls that don't apply to the current LOD mode.
+  for (const el of document.querySelectorAll('[data-mode]')) {
+    el.classList.toggle('inactive', el.dataset.mode !== params.lodMode);
+  }
 
   // Show slider values next to the sliders.
   for (const input of document.querySelectorAll('#panel input[type=range]')) {
     input.nextElementSibling.textContent = input.value;
   }
+  showClock(); // [DAY/NIGHT] hh:mm instead of hours
+}
+
+// [DAY/NIGHT] The clock: hours as a float (the slider only has 0.05 h steps).
+let clockHours = parseFloat($('timeOfDay').value);
+$('timeOfDay').addEventListener('input', () => { clockHours = parseFloat($('timeOfDay').value); });
+function showClock() {
+  const minutes = Math.floor(clockHours * 60) % 1440;
+  $('timeOfDay').nextElementSibling.textContent =
+    `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
 }
 
 const mb = (bytes) => (bytes / (1024 * 1024)).toFixed(0) + ' MB';
@@ -57,31 +217,128 @@ async function regenerate() {
 
   try {
     const t0 = performance.now();
-    const heightfield = generateHeightfield(params);
+    const key = [params.size, params.worldSize, params.seed, params.frequency, params.octaves,
+                 params.persistence, params.lacunarity, params.exponent].join();
+    if (key !== rawKey) { // [EROSION] was cachedKey / cachedHeightfield
+      cachedHeightfield = null; rawHeightfield = null; // let the old ones be freed first
+      rawHeightfield = generateHeightfield(params);
+      rawKey = key;
+    }
     const t1 = performance.now();
-    const mesh = buildTerrainMesh(heightfield, WORLD_SIZE, params.heightScale);
+
+    // =========================================================================
+    // [EROSION] BEFORE: the noise heightfield went straight to the GPU.
+    // NOW: optionally run droplets over it first (erosion.js). It's slow-ish
+    // (seconds), so it runs in batches and shows its progress in between.
+    // =========================================================================
+    const fullKey = key + '|' + (params.erosion ? [params.erosionDensity, params.erosionResolution].join() : 'no erosion');
+    let erosionCached = true;
+    if (fullKey !== erodedKey) { // [WATER] was cachedKey
+      erosionCached = false;
+      const e0 = performance.now();
+      if (params.erosion) {
+        const result = await erodeHeightfield(rawHeightfield,
+          { seed: params.seed, density: params.erosionDensity, resolution: params.erosionResolution },
+          async (fraction) => {
+            statusEl.textContent = `Eroding: ${Math.round(fraction * 100)}%`;
+            await nextFrame(); // let the page repaint
+          });
+        erodedHeightfield = { size: rawHeightfield.size, heights: result.heights }; // [WATER] was cachedHeightfield
+        renderer.uploadErosionMap(result.map);
+        erosionInfo = `${result.stats.droplets.toLocaleString()} drops at ${result.stats.resolution}²`;
+      } else {
+        erodedHeightfield = rawHeightfield; // [WATER] was cachedHeightfield
+        renderer.uploadErosionMap(null);
+        erosionInfo = 'off';
+      }
+      erosionMs = performance.now() - e0;
+      erodedKey = fullKey; // [WATER] was cachedKey
+    }
+
+    // =========================================================================
+    // [WATER] Lakes and rivers (water.js): find the water, carve the river
+    // channels. The sea needs nothing here: it's a level in the shader.
+    // =========================================================================
+    const waterKey = fullKey + '|' + (params.water
+      ? [params.lakes, params.riverCatchment, params.erosionResolution].join() : 'no water');
+    let waterCached = true;
+    if (waterKey !== cachedKey) {
+      waterCached = false;
+      const w0 = performance.now();
+      if (params.water) {
+        statusEl.textContent = 'Finding lakes and rivers…';
+        await nextFrame();
+        waterResult = buildWater(erodedHeightfield, {
+          resolution: params.erosionResolution, lakes: params.lakes,
+          riverThreshold: params.riverCatchment / 100,
+        });
+        cachedHeightfield = { size: erodedHeightfield.size, heights: waterResult.heights };
+        const cells = waterResult.water.size ** 2;
+        waterInfo = `lakes ${(100 * waterResult.stats.lakeCells / cells).toFixed(1)}%, ` +
+                    `river cells ${waterResult.stats.riverCells.toLocaleString()}`;
+      } else {
+        waterResult = null;
+        cachedHeightfield = erodedHeightfield;
+        waterInfo = 'off';
+      }
+      waterMs = performance.now() - w0;
+      cachedKey = waterKey;
+    }
+    const tMesh = performance.now(); // [EROSION] mesh timing starts after erosion
+    // [CHUNKS] Build chunks instead of one big mesh.
+    // [GPU HEIGHTMAP] No heightScale here any more: heights stay 0..1 and the
+    // shader scales them, so the Height slider doesn't rebuild anything.
+    const terrain = buildChunkedTerrain(cachedHeightfield, params.worldSize, params.chunkQuads);
     const t2 = performance.now();
-    renderer.uploadMesh(mesh);
-    gpuFinish();
+    renderer.uploadTerrain(terrain, cachedHeightfield); // [GPU HEIGHTMAP] + the heights, as a texture
+    renderer.uploadWater(waterResult ? waterResult.water : null); // [WATER] after: it extends the new quadtree
+
+    // [NORMAL MAP] Slopes + mipmaps on the CPU, then upload as a texture.
+    let slopeMapCached = true;
+    if (slopeMapKey !== cachedKey) {
+      slopeMapCached = false;
+      const s0 = performance.now();
+      const levels = buildSlopeMap(cachedHeightfield);
+      slopeMapMs = performance.now() - s0;
+      renderer.uploadNormalMap(levels);
+      slopeMapBytes = levels.reduce((sum, l) => sum + l.size * l.size * 4, 0); // RG16F = 4 bytes
+      slopeMapKey = cachedKey;
+    }
+    renderer.gl.finish(); // wait for the GPU so the upload time is honest
     const t3 = performance.now();
 
-    builtSize = params.size;
-    linesBuiltFor = 0;
-    const gpuBytes = mesh.vertexData.byteLength + mesh.triangleIndices.byteLength;
+    camera.setWorldSize(params.worldSize); // [WORLD SIZE]
+    totalTriangles = terrain.triangleCount;
+
+    // [GPU HEIGHTMAP] BEFORE: chunks * n*n vertices * 24 bytes.
+    // NOW: 4 bytes per height texel + one tiny shared grid.
+    const gpuBytes = params.size * params.size * 4 + terrain.gridCoords.byteLength +
+                     terrain.triangleIndices.byteLength + terrain.lineIndices.byteLength +
+                     slopeMapBytes + // [NORMAL MAP] 4 bytes per texel, +1/3 for mipmaps
+                     materialBytes;  // [TEXTURE SPLATTING] 4 layers of 256² RGBA + mipmaps
     genStats =
-      `vertices   ${mesh.vertexCount.toLocaleString()}\n` +
-      `triangles  ${mesh.triangleCount.toLocaleString()}\n` +
+      `vertices   ${terrain.vertexCount.toLocaleString()}\n` +
+      `triangles  ${terrain.triangleCount.toLocaleString()}\n` +
       `gpu memory ${mb(gpuBytes)}\n` +
-      `noise      ${(t1 - t0).toFixed(0)} ms\n` +
-      `mesh       ${(t2 - t1).toFixed(0)} ms\n` +
-      `upload     ${(t3 - t2).toFixed(0)} ms`;
+      `grid step  ${(params.worldSize / (params.size - 1)).toFixed(1)} m\n` + // [WORLD SIZE]
+      `noise      ${(t1 - t0).toFixed(0)} ms${t1 - t0 < 1 ? ' (cached)' : ''}\n` +
+      `erosion    ${erosionCached ? '0 ms (cached)' : erosionMs.toFixed(0) + ' ms'}, ${erosionInfo}\n` + // [EROSION]
+      `water      ${waterCached ? '0 ms (cached)' : waterMs.toFixed(0) + ' ms'}, ${waterInfo}\n` +       // [WATER]
+      `mesh       ${(t2 - tMesh).toFixed(0)} ms\n` +
+      `normal map ${slopeMapCached ? '0 ms (cached)' : slopeMapMs.toFixed(0) + ' ms'}\n` + // [NORMAL MAP]
+      `upload     ${(t3 - t2).toFixed(0)} ms\n` +
+      `materials  ${materialsMs.toFixed(0)} ms (once, at startup)\n` + // [TEXTURE SPLATTING]
+      `cloud noise ${cloudNoiseMs.toFixed(0)} ms, ${(cloudNoiseBytes / 1024).toFixed(0)} KB (once)`; // [CLOUDS]
     statusEl.textContent = '';
-    // `mesh` and `heightfield` go out of scope here, so the browser can free
-    // the CPU copies: the GPU has its own copy now.
-    ensureLines();
+    lastGoodSize = params.size;
   } catch (e) {
-    genStats = '';
     statusEl.textContent = e.message + ' Try a smaller size.';
+    cachedHeightfield = null; cachedKey = ''; // don't keep a heightfield the GPU refused
+    rawHeightfield = null; rawKey = '';       // [EROSION]
+    erodedHeightfield = null; erodedKey = ''; // [WATER]
+    slopeMapKey = '';
+    // The previous terrain is still on screen: put the size back to match it.
+    if (lastGoodSize) $('size').value = lastGoodSize;
     console.error(e);
   }
 
@@ -89,44 +346,57 @@ async function regenerate() {
   if (pending) { pending = false; regenerate(); }
 }
 
-// Build the wireframe index buffer only when a wireframe mode is selected.
-function ensureLines() {
-  if (params.drawMode === 'solid' || linesBuiltFor === builtSize || !builtSize) return;
-  try {
-    const lines = buildLineIndices(builtSize);
-    renderer.uploadLines(lines);
-    linesBuiltFor = builtSize;
-  } catch (e) {
-    statusEl.textContent = 'Wireframe: ' + e.message;
-    $('drawMode').value = params.drawMode = 'solid';
-  }
+// Settings that only change how we draw, not what we draw: no rebuild.
+const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMode',
+                           'lod', 'maxPixelError', 'stitch', // [GEOMIPMAPPING]
+                           'heightScale',                     // [GPU HEIGHTMAP] instant now
+                           'lodMode', 'lodDistance', 'morph', // [CDLOD]
+                           'normalMap',                       // [NORMAL MAP]
+                           'detail', 'detailLevels', 'detailStrength', // [DETAIL NOISE]
+                           'splat', 'texScale', 'triplanar', 'heightBlend', // [TEXTURE SPLATTING]
+                           'shadows', 'sunElevation', 'sunAzimuth', 'shadowSoftness', // [SHADOWS]
+                           'seaLevel', // [WATER] the sea is just a level in the shader
+                           'atmosphere', 'visibility', // [ATMOSPHERE]
+                           'clouds', 'cloudCoverage', 'cloudBase', 'cloudThickness', 'cloudSize', // [CLOUDS]
+                           'cloudDensity', 'cloudWind', 'cloudResolution',
+                           'clock', 'timeOfDay', 'dayLength', 'latitude', 'dayOfYear', 'moonPhase', // [DAY/NIGHT]
+                           'weatherPreset', 'weatherChange', 'precipitation', 'snowing', 'lightning', // [WEATHER]
+                           'wetness', 'snowCover']);
+
+// [WEATHER] The weather. A preset starts a transition from the current values.
+const weather = new Weather();
+function currentWeather() {
+  const w = { snowing: params.snowing, lightning: params.lightning };
+  for (const id of WEATHER_SLIDERS) w[id] = params[id];
+  return w;
+}
+$('weatherPreset').addEventListener('change', () => {
+  weather.startTransition(currentWeather(), $('weatherPreset').value, params.weatherChange);
+});
+// Dragging these sets the accumulated values directly.
+$('wetness').addEventListener('input', () => { weather.wetness = parseFloat($('wetness').value); });
+$('snowCover').addEventListener('input', () => { weather.snowCover = parseFloat($('snowCover').value); });
+// Show a value on a slider without triggering anything.
+function showValue(id, v) {
+  $(id).value = v;
+  $(id).nextElementSibling.textContent = $(id).value;
 }
 
-// Make the upload time honest: bufferData returns before the GPU has
-// actually finished copying. gl.finish() waits for it.
-function gpuFinish() { renderer.gl.finish(); }
-
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
-  if (input.id === 'drawMode') {
-    // No need to rebuild the terrain for this, maybe just the line buffer.
-    input.addEventListener('input', async () => {
-      readParams();
-      if (params.drawMode !== 'solid' && linesBuiltFor !== builtSize) {
-        statusEl.textContent = 'Building wireframe…';
-        await nextFrame();
-        statusEl.textContent = '';
-        ensureLines();
-      }
-    });
+  if (DRAW_ONLY.has(input.id)) {
+    input.addEventListener('input', readParams);
     continue;
   }
   // 'input' fires continuously while dragging; 'change' fires on release.
+  // [EROSION] Erosion takes about a second even on small grids: its slider
+  // always waits for release.
+  const slow = input.id === 'erosionDensity' || input.id === 'riverCatchment'; // [WATER] rivers too
   input.addEventListener('input', () => {
-    if (parseInt($('size').value, 10) <= LIVE_UPDATE_MAX_SIZE) regenerate();
+    if (!slow && parseInt($('size').value, 10) <= LIVE_UPDATE_MAX_SIZE) regenerate();
     else readParams(); // just update the number labels
   });
   input.addEventListener('change', () => {
-    if (input.id === 'size' || parseInt($('size').value, 10) > LIVE_UPDATE_MAX_SIZE) regenerate();
+    if (input.type !== 'range' || slow || parseInt($('size').value, 10) > LIVE_UPDATE_MAX_SIZE) regenerate();
   });
 }
 $('randomSeed').addEventListener('click', () => {
@@ -134,9 +404,50 @@ $('randomSeed').addEventListener('click', () => {
   regenerate();
 });
 
+// [FRUSTUM CULLING] Keyboard shortcuts for the debug toggles.
+window.addEventListener('keydown', (e) => {
+  if (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') return;
+  const toggle = { KeyF: 'freeze', KeyB: 'showBoxes', KeyL: 'lod', KeyC: 'stitch', // [GEOMIPMAPPING] L, C
+                   KeyM: 'morph',                                                    // [CDLOD] M
+                   KeyN: 'normalMap',                                                // [NORMAL MAP] N
+                   KeyG: 'detail',                                                   // [DETAIL NOISE] G
+                   KeyT: 'splat',                                                    // [TEXTURE SPLATTING] T
+                   KeyH: 'shadows',                                                  // [SHADOWS] H
+                   KeyR: 'erosion',                                                  // [EROSION] R
+                   KeyO: 'water',                                                    // [WATER] O
+                   KeyK: 'atmosphere',                                               // [ATMOSPHERE] K
+                   KeyU: 'clouds',                                                   // [CLOUDS] U
+                   KeyY: 'clock' }[e.code];                                          // [DAY/NIGHT] Y
+  // [WEATHER] X: next weather preset.
+  if (e.code === 'KeyX') {
+    const select = $('weatherPreset');
+    select.selectedIndex = (select.selectedIndex + 1) % select.options.length;
+    select.dispatchEvent(new Event('change'));
+  }
+  if (toggle) {
+    $(toggle).checked = !$(toggle).checked;
+    if (toggle === 'erosion' || toggle === 'water') regenerate(); // [EROSION] [WATER] change the terrain itself
+    else readParams();
+  }
+});
+
+// [CDLOD] Height of a point above the terrain directly below it (nearest
+// heightmap texel). CDLOD uses it as the vertical part of LOD distances.
+function heightAboveGround(p) {
+  const hf = cachedHeightfield;
+  if (!hf) return p[1];
+  const cell = params.worldSize / (hf.size - 1);
+  const clampIdx = (v) => Math.min(Math.max(Math.round((v + params.worldSize / 2) / cell), 0), hf.size - 1);
+  const ground = hf.heights[clampIdx(p[2]) * hf.size + clampIdx(p[0])] * params.heightScale;
+  return p[1] - ground;
+}
+
 // ---- Main loop ----
 let last = performance.now();
-let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0;
+let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0, selectMs = 0;
+let shadowRebuilds = 0; // [SHADOWS] how often the shadow map was rebuilt
+let skyRebuilds = 0;    // [ATMOSPHERE] how often the sky texture was rebuilt
+let frozenCameraPos = null; // [GEOMIPMAPPING] LOD distances measured from here when frozen
 
 function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.1);
@@ -148,24 +459,149 @@ function frame(now) {
   const c0 = performance.now();
   camera.update(dt);
   const aspect = renderer.resize();
-  renderer.render({
-    viewProj: camera.viewProjection(aspect),
+  const viewProj = camera.viewProjection(aspect);
+
+  // [FRUSTUM CULLING] Freeze: remember the matrix once, keep using it.
+  const freeze = $('freeze').checked;
+  if (freeze && !frozenCullViewProj) frozenCullViewProj = viewProj;
+  if (!freeze) frozenCullViewProj = null;
+  // [GEOMIPMAPPING] Freeze also freezes LOD selection, so you can fly out and
+  // see the detail rings around the spot where you froze.
+  if (freeze && !frozenCameraPos) frozenCameraPos = [...camera.position];
+  if (!freeze) frozenCameraPos = null;
+
+  // [GEOMIPMAPPING] Something h metres tall at distance d covers about
+  // h * pixelsPerRadian / d pixels on screen (for small angles), where
+  // pixelsPerRadian = screen height in pixels / (2 * tan(fov / 2)).
+  const pixelsPerRadian = renderer.gl.canvas.height / (2 * Math.tan(camera.fovY / 2));
+
+  // [DAY/NIGHT] Advance the clock; where are the sun, moon and stars?
+  let sky = null;
+  if (params.clock) {
+    if (params.dayLength > 0) {
+      clockHours = (clockHours + dt * 24 / (params.dayLength * 60)) % 24;
+      $('timeOfDay').value = clockHours;
+      showClock();
+    }
+    sky = celestial({ hours: clockHours, latitude: params.latitude, dayOfYear: params.dayOfYear,
+                      moonPhase: params.moonPhase });
+    // The (disabled) sun sliders show where the sun is.
+    const { elevation, azimuth } = anglesOf(sky.sunDir);
+    $('sunElevation').nextElementSibling.textContent = elevation.toFixed(1);
+    $('sunAzimuth').nextElementSibling.textContent = azimuth.toFixed(0);
+  }
+
+  // [WEATHER] Transitions, wet ground, snow cover, lightning.
+  const blended = weather.update(dt, now / 1000, params);
+  if (blended) {
+    for (const id of WEATHER_SLIDERS) showValue(id, blended[id]);
+    $('snowing').checked = blended.snowing;
+    $('lightning').checked = blended.lightning;
+    readParams();
+    Object.assign(params, blended); // exact values (sliders round to their steps)
+  }
+  if (Math.abs(weather.wetness - parseFloat($('wetness').value)) > 0.005) showValue('wetness', weather.wetness);
+  if (Math.abs(weather.snowCover - parseFloat($('snowCover').value)) > 0.005) showValue('snowCover', weather.snowCover);
+
+  const r = renderer.render({
+    viewProj,
+    cullViewProj: frozenCullViewProj || viewProj,
     cameraPos: camera.position,
     heightScale: params.heightScale,
+    worldSize: camera.worldSize, // [WORLD SIZE] for fog
     drawMode: params.drawMode,
+    culling: params.culling,
+    tintMode: params.tintMode,
+    showBoxes: params.showBoxes,
+    showFrustum: !!frozenCullViewProj,
+    // [GEOMIPMAPPING]
+    lod: params.lod,
+    lodCameraPos: frozenCameraPos || camera.position,
+    pixelsPerRadian,
+    maxPixelError: params.maxPixelError,
+    stitch: params.stitch,
+    // [CDLOD]
+    lodMode: params.lodMode,
+    lodDistance: params.lodDistance,
+    lodCameraHeight: heightAboveGround(frozenCameraPos || camera.position),
+    morph: params.morph,
+    normalMap: params.normalMap, // [NORMAL MAP]
+    // [DETAIL NOISE]
+    detail: params.detail,
+    detailLevels: params.detailLevels,
+    detailStrength: params.detailStrength,
+    // [TEXTURE SPLATTING]
+    splat: params.splat,
+    texScale: params.texScale,
+    triplanar: params.triplanar,
+    heightBlend: params.heightBlend,
+    // [SHADOWS]
+    shadows: params.shadows,
+    sunElevation: params.sunElevation,
+    sunAzimuth: params.sunAzimuth,
+    // [DAY/NIGHT] (undefined without the clock: the sliders are used)
+    sunDir: sky?.sunDir,
+    moonDir: sky?.moonDir,
+    moonIllumination: sky?.moonIllumination,
+    starMatrix: sky?.starMatrix,
+    shadowSoftness: params.shadowSoftness,
+    // [WATER]
+    water: params.water,
+    seaLevel: params.seaLevel,
+    time: now / 1000,
+    // [ATMOSPHERE]
+    atmosphere: params.atmosphere,
+    visibility: params.visibility,
+    // [CLOUDS]
+    clouds: params.clouds,
+    cloudCoverage: params.cloudCoverage,
+    cloudBase: params.cloudBase,
+    cloudThickness: params.cloudThickness,
+    cloudSize: params.cloudSize,
+    cloudDensity: params.cloudDensity,
+    cloudWind: params.cloudWind,
+    cloudResolution: params.cloudResolution,
+    weather: weather.frame(params), // [WEATHER]
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
+  selectMs = selectMs * 0.9 + r.selectMs * 0.1;
+  if (r.shadowRebuilt) shadowRebuilds++; // [SHADOWS]
+  if (r.skyRebuilt) skyRebuilds++;       // [ATMOSPHERE]
 
   const gpu = renderer.timerExt
     ? (renderer.gpuMs === null ? '…' : renderer.gpuMs.toFixed(2) + ' ms')
     : 'n/a in this browser';
   statsEl.textContent =
     `fps        ${fps.toFixed(0)}\n` +
+    `speed      ${(camera.speed * camera.speedMultiplier * 3.6).toFixed(0)} km/h (wheel)\n` +
     `gpu frame  ${gpu}\n` +
     `cpu frame  ${cpuMs.toFixed(2)} ms\n` +
+    // [CHUNKS] + [FRUSTUM CULLING] stats
+    // [CDLOD] In CDLOD mode these are quadtree nodes (or node quarters).
+    `${params.lodMode === 'cdlod' ? 'nodes     ' : 'chunks    '} ${r.visibleChunks}` +
+      (params.lodMode === 'cdlod' ? ' drawn\n' : ` / ${r.totalChunks} drawn\n`) +
+    `draw calls ${r.drawCalls}\n` +
+    `tris drawn ${r.trianglesDrawn.toLocaleString()} (${(100 * r.trianglesDrawn / totalTriangles).toFixed(1)}%)\n` +
+    // [CDLOD] culling and LOD selection are one tree walk now: one timer
+    // (was "cull time" + "lod time").
+    `select     ${selectMs.toFixed(2)} ms\n` +
+    // [GEOMIPMAPPING] stats: visible chunks/nodes per level, level 0 first
+    `levels     ${r.levelCounts.join(' ')}\n` +
+    // [SHADOWS] rebuilt only when sun, height or terrain change: watch this
+    // number stay still while you fly, and climb while you drag the sun.
+    (params.shadows ? `shadow map ${r.shadowSize}², rebuilt ${shadowRebuilds}×\n` : '') +
+    (params.atmosphere ? `sky texture 128×64, rebuilt ${skyRebuilds}×\n` : '') + // [ATMOSPHERE]
+    (r.cloudImage ? `clouds     ${r.cloudImage[0]}×${r.cloudImage[1]} image\n` : '') + // [CLOUDS]
+    (params.clock ? `light      ${r.lightIsMoon ? 'moon' : 'sun'}\n` : '') + // [DAY/NIGHT]
+    (r.particles ? `${params.snowing ? 'snowflakes' : 'raindrops '} ${r.particles.toLocaleString()} (1 draw call)\n` : '') + // [WEATHER]
+    `ground     ${(100 * weather.wetness).toFixed(0)}% wet, ${(100 * weather.snowCover).toFixed(0)}% snow\n` +
     genStats;
   requestAnimationFrame(frame);
 }
 
 regenerate();
 requestAnimationFrame(frame);
+
+// Handy for experiments in the browser console, e.g.
+//   terrain.camera.position = [0, 150, 0]
+window.terrain = { camera, renderer, params, heightAboveGround, weather }; // [WEATHER] weather

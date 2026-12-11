@@ -5,7 +5,7 @@
 
 import { createPerlin2D, fbm } from './noise.js';
 
-export function generateHeightfield({ size, seed, frequency, octaves, lacunarity, persistence, exponent }) {
+export function generateHeightfield({ size, worldSize, seed, frequency, octaves, lacunarity, persistence, exponent }) {
   const noise = createPerlin2D(seed);
   const heights = new Float32Array(size * size);
 
@@ -14,8 +14,13 @@ export function generateHeightfield({ size, seed, frequency, octaves, lacunarity
       // Map the grid cell to noise space. Dividing by (size - 1) means the
       // terrain has the same shape whatever the resolution: a bigger grid
       // just samples the same hills more finely.
-      const nx = (x / (size - 1)) * frequency;
-      const nz = (z / (size - 1)) * frequency;
+      // [WORLD SIZE] BEFORE: `frequency` was "noise cells across the whole
+      //   terrain", so a bigger world would only stretch the same hills.
+      // NOW: `frequency` is "noise cells per km", so a 16 km world has 16x
+      //   as many hills across it, like real land.
+      const worldKm = worldSize / 1000;
+      const nx = (x / (size - 1)) * frequency * worldKm;
+      const nz = (z / (size - 1)) * frequency * worldKm;
 
       heights[z * size + x] = fbm(noise, nx, nz, octaves, lacunarity, persistence); // ~ -1..1
     }
