@@ -9,7 +9,18 @@ import { buildMaterialTextures } from './materials.js'; // [TEXTURE SPLATTING]
 import { erodeHeightfield } from './erosion.js'; // [EROSION]
 import { buildWater } from './water.js'; // [WATER]
 import { buildCloudNoise } from './clouds.js'; // [CLOUDS]
+import { celestial, anglesOf } from './daynight.js'; // [DAY/NIGHT]
 
+// =============================================================================
+// [DAY/NIGHT] What changed in this file
+// BEFORE: the sun came from the two sliders (elevation, azimuth).
+// NOW: with the CLOCK on, the time of day advances every frame (a whole day
+//   takes "Day length" minutes) and daynight.js turns time, latitude and
+//   season into the sun's and moon's directions and the stars' rotation,
+//   passed to renderer.render(). The sun sliders then just SHOW where the
+//   sun is. Y toggles the clock.
+// =============================================================================
+//
 // =============================================================================
 // [CLOUDS] What changed in this file
 // BEFORE: no clouds.
@@ -133,6 +144,13 @@ function readParams() {
   // [ATMOSPHERE]
   params.atmosphere = $('atmosphere').checked;
   params.visibility = parseFloat($('visibility').value);
+  // [DAY/NIGHT]
+  params.clock = $('clock').checked;
+  params.dayLength = parseFloat($('dayLength').value);
+  params.latitude = parseFloat($('latitude').value);
+  params.dayOfYear = parseInt($('dayOfYear').value, 10);
+  params.moonPhase = parseFloat($('moonPhase').value);
+  $('sunElevation').disabled = $('sunAzimuth').disabled = params.clock;
   // [CLOUDS]
   params.clouds = $('clouds').checked;
   for (const id of ['cloudCoverage', 'cloudBase', 'cloudThickness', 'cloudSize', 'cloudDensity', 'cloudWind', 'cloudResolution']) {
@@ -156,6 +174,16 @@ function readParams() {
   for (const input of document.querySelectorAll('#panel input[type=range]')) {
     input.nextElementSibling.textContent = input.value;
   }
+  showClock(); // [DAY/NIGHT] hh:mm instead of hours
+}
+
+// [DAY/NIGHT] The clock: hours as a float (the slider only has 0.05 h steps).
+let clockHours = parseFloat($('timeOfDay').value);
+$('timeOfDay').addEventListener('input', () => { clockHours = parseFloat($('timeOfDay').value); });
+function showClock() {
+  const minutes = Math.floor(clockHours * 60) % 1440;
+  $('timeOfDay').nextElementSibling.textContent =
+    `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
 }
 
 const mb = (bytes) => (bytes / (1024 * 1024)).toFixed(0) + ' MB';
@@ -313,7 +341,8 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'seaLevel', // [WATER] the sea is just a level in the shader
                            'atmosphere', 'visibility', // [ATMOSPHERE]
                            'clouds', 'cloudCoverage', 'cloudBase', 'cloudThickness', 'cloudSize', // [CLOUDS]
-                           'cloudDensity', 'cloudWind', 'cloudResolution']);
+                           'cloudDensity', 'cloudWind', 'cloudResolution',
+                           'clock', 'timeOfDay', 'dayLength', 'latitude', 'dayOfYear', 'moonPhase']); // [DAY/NIGHT]
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {
@@ -349,7 +378,8 @@ window.addEventListener('keydown', (e) => {
                    KeyR: 'erosion',                                                  // [EROSION] R
                    KeyO: 'water',                                                    // [WATER] O
                    KeyK: 'atmosphere',                                               // [ATMOSPHERE] K
-                   KeyU: 'clouds' }[e.code];                                         // [CLOUDS] U
+                   KeyU: 'clouds',                                                   // [CLOUDS] U
+                   KeyY: 'clock' }[e.code];                                          // [DAY/NIGHT] Y
   if (toggle) {
     $(toggle).checked = !$(toggle).checked;
     if (toggle === 'erosion' || toggle === 'water') regenerate(); // [EROSION] [WATER] change the terrain itself
@@ -401,6 +431,22 @@ function frame(now) {
   // pixelsPerRadian = screen height in pixels / (2 * tan(fov / 2)).
   const pixelsPerRadian = renderer.gl.canvas.height / (2 * Math.tan(camera.fovY / 2));
 
+  // [DAY/NIGHT] Advance the clock; where are the sun, moon and stars?
+  let sky = null;
+  if (params.clock) {
+    if (params.dayLength > 0) {
+      clockHours = (clockHours + dt * 24 / (params.dayLength * 60)) % 24;
+      $('timeOfDay').value = clockHours;
+      showClock();
+    }
+    sky = celestial({ hours: clockHours, latitude: params.latitude, dayOfYear: params.dayOfYear,
+                      moonPhase: params.moonPhase });
+    // The (disabled) sun sliders show where the sun is.
+    const { elevation, azimuth } = anglesOf(sky.sunDir);
+    $('sunElevation').nextElementSibling.textContent = elevation.toFixed(1);
+    $('sunAzimuth').nextElementSibling.textContent = azimuth.toFixed(0);
+  }
+
   const r = renderer.render({
     viewProj,
     cullViewProj: frozenCullViewProj || viewProj,
@@ -437,6 +483,11 @@ function frame(now) {
     shadows: params.shadows,
     sunElevation: params.sunElevation,
     sunAzimuth: params.sunAzimuth,
+    // [DAY/NIGHT] (undefined without the clock: the sliders are used)
+    sunDir: sky?.sunDir,
+    moonDir: sky?.moonDir,
+    moonIllumination: sky?.moonIllumination,
+    starMatrix: sky?.starMatrix,
     shadowSoftness: params.shadowSoftness,
     // [WATER]
     water: params.water,
@@ -484,6 +535,7 @@ function frame(now) {
     (params.shadows ? `shadow map ${r.shadowSize}², rebuilt ${shadowRebuilds}×\n` : '') +
     (params.atmosphere ? `sky texture 128×64, rebuilt ${skyRebuilds}×\n` : '') + // [ATMOSPHERE]
     (r.cloudImage ? `clouds     ${r.cloudImage[0]}×${r.cloudImage[1]} image\n` : '') + // [CLOUDS]
+    (params.clock ? `light      ${r.lightIsMoon ? 'moon' : 'sun'}\n` : '') + // [DAY/NIGHT]
     genStats;
   requestAnimationFrame(frame);
 }

@@ -55,6 +55,23 @@
 //
 // Units: metres. Sea level is y = 0; the planet's centre is 6371 km below.
 // =============================================================================
+//
+// =============================================================================
+// [DAY/NIGHT] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: one light, the sun, always above the horizon.
+// NOW (positions from daynight.js):
+//   - The MAIN LIGHT can be the moon: uSunColor (the light the terrain,
+//     water and clouds are lit by) is now "lightColor": the sun by day,
+//     dim bluish moonlight by night (moon phase x the air it crosses).
+//   - NIGHT SKY: single scattering of sunlight goes black once the sun is
+//     well below the horizon. Real nights aren't black: moonlight is
+//     scattered too, and there's airglow and starlight. A small night-sky
+//     colour (uNightSky) is added to the sky, the haze and the ambient light.
+//   - The sky shader draws STARS (procedural: a random star in some cells
+//     of the turning celestial sphere, twinkling), the MOON's disc with its
+//     phase (lit on the side facing the sun) and a glow around it.
+// =============================================================================
 
 export const PLANET_RADIUS = 6371e3;
 export const ATMOSPHERE_RADIUS = 6471e3;           // 100 km of atmosphere
@@ -66,6 +83,12 @@ export const OZONE_BETA = [0.65e-6, 1.881e-6, 0.085e-6]; // absorption at its de
 export const OZONE_CENTER = 25000, OZONE_WIDTH = 15000; // a "tent": densest at 25 km, none below 10 or above 40
 export function ozoneDensity(h) { return Math.max(0, 1 - Math.abs(h - OZONE_CENTER) / OZONE_WIDTH); }
 export const SUN_INTENSITY = 22;
+// [DAY/NIGHT] Night colours, already "exposed" for the screen. (The real moon
+// is ~400,000x dimmer than the sun: we see at night because our eyes adapt,
+// a much bigger exposure range than the auto exposure covers.)
+export const MOON_LIGHT = [0.3, 0.36, 0.52];       // full moon, high up
+const NIGHT_SKY = [0.012, 0.02, 0.045];             // no moon: airglow, starlight
+const MOONLIT_SKY = [0.025, 0.045, 0.095];          // added by a full moon
 const SKY_LUT_WIDTH = 128, SKY_LUT_HEIGHT = 64;
 
 // Mie extinction (per metre at sea level) from visibility in km.
@@ -162,6 +185,8 @@ uniform sampler2D uSkyLut;         // 128x64: azimuth x elevation, already tone-
 uniform vec3 uBetaR;
 uniform float uBetaM;
 uniform vec3 uSunColor;            // sunlight after the trip through the air (CPU)
+                                   // [DAY/NIGHT] = the MAIN light: moonlight at night
+uniform vec3 uNightSky;            // [DAY/NIGHT] added to the sky and ambient at night
 
 // Sky colour in a direction (upper hemisphere; below the horizon -> horizon).
 // v = sqrt(elevation / 90deg): more texture rows near the horizon, where the
@@ -170,12 +195,12 @@ vec3 skyColor(vec3 dir) {
   float azimuth = atan(dir.z, dir.x);
   float elevation = asin(clamp(dir.y, 0.0, 1.0));
   vec2 uv = vec2(azimuth / 6.2831853 + 0.5, sqrt(elevation / 1.5707963));
-  return textureLod(uSkyLut, uv, 0.0).rgb;
+  return textureLod(uSkyLut, uv, 0.0).rgb + uNightSky * (1.6 - 0.8 * sqrt(max(dir.y, 0.0))); // [DAY/NIGHT]
 }
 
 // The average sky: the smallest mip level of the sky texture. Ambient light.
 vec3 skyAmbient() {
-  return textureLod(uSkyLut, vec2(0.5, 0.5), 10.0).rgb;
+  return textureLod(uSkyLut, vec2(0.5, 0.5), 10.0).rgb + uNightSky * 1.5; // [DAY/NIGHT]
 }
 
 // Air (density x metres) on a straight segment between heights h0 and h1 of
@@ -233,10 +258,23 @@ const SKY_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 uniform mat4 uInverseViewProj;   // screen -> world, to get each pixel's direction
 uniform vec3 uCameraPos;
-uniform vec3 uSunDir;
+uniform vec3 uSunDir;            // [DAY/NIGHT] here always the SUN (not the main light)
 uniform vec2 uViewport;
+uniform vec3 uSunDisc;           // [DAY/NIGHT] the sun's colour (uSunColor is the main light now)
+uniform vec3 uMoonDir;           // [DAY/NIGHT]
+uniform vec3 uMoonDisc;          // [DAY/NIGHT] colour of the lit moon
+uniform mat3 uStarMatrix;        // [DAY/NIGHT] world direction -> celestial sphere
+uniform float uNight;            // [DAY/NIGHT] 0 day .. 1 night
+uniform float uTime;
 ${ATMOSPHERE_GLSL}
 out vec4 outColor;
+
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+
 void main() {
   vec2 ndc = gl_FragCoord.xy / uViewport * 2.0 - 1.0;
   vec4 far = uInverseViewProj * vec4(ndc, 1.0, 1.0);
@@ -245,7 +283,54 @@ void main() {
   // The sun's disc (about 0.5 degrees across; a bit bigger so you can see it),
   // with a soft edge.
   float sun = smoothstep(0.99990, 0.99997, dot(dir, uSunDir));
-  color += sun * uSunColor * 4.0;
+  color += sun * uSunDisc * 4.0; // [DAY/NIGHT] was uSunColor
+
+  // [DAY/NIGHT] The moon: a sphere lit from the sun's side. For a pixel on
+  // its disc, x = distance from the centre (0..1 of the radius); the
+  // sphere's surface there faces us and sideways, normal n. Lit where n
+  // faces the sun: that's what makes the phases (crescent, half, full).
+  const float MOON_RADIUS = 0.012;           // radians (~2.5x the real moon)
+  float cosMoon = dot(dir, uMoonDir);
+  float moonMask = 0.0;
+  vec3 moonColor = vec3(0.0);
+  if (cosMoon > 0.999) {
+    vec3 side = (dir - uMoonDir * cosMoon) / sin(MOON_RADIUS);
+    float x = length(side);
+    moonMask = 1.0 - smoothstep(0.92, 1.0, x);
+    vec3 n = side - uMoonDir * sqrt(max(1.0 - x * x, 0.0));
+    float lit = smoothstep(-0.08, 0.12, dot(n, uSunDir));
+    // Darker "seas" (maria): a few soft blotches.
+    vec2 q = vec2(dot(side, normalize(cross(uMoonDir, vec3(0.0, 1.0, 0.0)))), side.y) * 3.0;
+    float maria = 0.75 + 0.25 * sin(q.x * 2.1 + 1.3) * sin(q.y * 1.7 + 0.4) + 0.08 * sin(q.x * 5.3 - q.y * 4.1);
+    moonColor = uMoonDisc * lit * maria;
+  }
+  // Glow around the moon (moonlight scattered by haze), brighter at night.
+  color += uMoonDisc * 0.06 * pow(max(cosMoon, 0.0), 800.0) * uNight;
+
+  // [DAY/NIGHT] Stars: the celestial sphere is cut into cells (180 per
+  // radian); a few cells hold a star at a random spot. The direction is
+  // first turned into celestial coordinates (uStarMatrix), so the stars
+  // turn with the sky. Hidden by daylight (the sky's own brightness), faded
+  // near the horizon (more air), twinkling.
+  if (uNight > 0.0 && dir.y > 0.0) {
+    vec3 c = uStarMatrix * dir * 180.0;
+    vec3 cell = floor(c);
+    float h = hash13(cell);
+    if (h > 0.992) {
+      vec3 centre = cell + 0.25 + 0.5 * vec3(hash13(cell + 7.1), hash13(cell + 3.7), hash13(cell + 1.3));
+      float d = length(c - centre);
+      float brightness = pow(hash13(cell + 9.9), 4.0) * 2.0 + 0.25;
+      float twinkle = 0.75 + 0.25 * sin(uTime * (2.0 + 5.0 * h) + h * 400.0);
+      float skyBrightness = dot(color, vec3(0.3, 0.6, 0.1));
+      float star = (1.0 - smoothstep(0.08, 0.3, d)) * brightness * twinkle *
+                   uNight * smoothstep(0.0, 0.25, dir.y) * (1.0 - smoothstep(0.03, 0.15, skyBrightness));
+      vec3 tint = mix(vec3(1.0, 0.85, 0.7), vec3(0.75, 0.85, 1.0), hash13(cell + 5.5));
+      color += star * tint * (1.0 - moonMask);
+    }
+  }
+  // The moon hides what's behind it (its dark side shows only the sky glow).
+  color = mix(color, skyColor(dir) * 0.5 + moonColor, moonMask);
+
   outColor = vec4(min(color, vec3(1.0)), 1.0);
 }
 `;
@@ -299,7 +384,8 @@ export class Atmosphere {
       ['uSunDir', 'uCameraHeight', 'uBetaR', 'uBetaM', 'uExposure']);
     this.skyProgram = program(gl, FULLSCREEN_VERTEX_SHADER, SKY_FRAGMENT_SHADER,
       ['uInverseViewProj', 'uCameraPos', 'uSunDir', 'uViewport', 'uSkyLut', 'uBetaR', 'uBetaM',
-       'uSunColor', 'uAtmosphere']);
+       'uSunColor', 'uAtmosphere',
+       'uNightSky', 'uSunDisc', 'uMoonDir', 'uMoonDisc', 'uStarMatrix', 'uNight', 'uTime']); // [DAY/NIGHT]
     this.vao = gl.createVertexArray();
 
     // The sky texture: RGBA8 (already tone-mapped to 0..1), mipmapped (the
@@ -322,7 +408,9 @@ export class Atmosphere {
 
   // Everything the frame needs: coefficients, sun colour; rebuilds the sky
   // texture if the sun, haze or camera height (in 250 m steps) changed.
-  update({ sunDir, cameraHeight, visibilityKm }) {
+  // [DAY/NIGHT] Also: the moon and which light is the main one (daynight.js
+  // mainLight), for the light colour, the night sky and the moon's disc.
+  update({ sunDir, cameraHeight, visibilityKm, moonDir, moonIllumination, light }) {
     const gl = this.gl;
     const betaM = mieFromVisibility(visibilityKm);
     const sun = sunTransmittance(sunDir, cameraHeight, betaM);
@@ -330,8 +418,25 @@ export class Atmosphere {
     // less light, so turn the brightness up, up to 4x. Applied to the sky
     // AND the sunlight, so they stay consistent.
     const brightness = 0.3 * sun[0] + 0.6 * sun[1] + 0.1 * sun[2];
-    const exposure = Math.min(4, Math.max(1, 1 / Math.sqrt(Math.max(brightness, 1e-3) / 0.85)));
-    this.params = { betaR: RAYLEIGH_BETA, betaM, sunColor: sun.map((t) => t * 1.2 * exposure) };
+    // [DAY/NIGHT] After sunset, the eyes keep adapting to the fading
+    // twilight: the cap rises from 4x to 12x as the sun sinks to -8 degrees.
+    const sunBelow = Math.min(Math.max(-Math.asin(sunDir[1]) * 180 / Math.PI / 8, 0), 1);
+    const maxExposure = 4 + 8 * sunBelow;
+    const exposure = Math.min(maxExposure, Math.max(1, 1 / Math.sqrt(Math.max(brightness, 1e-4) / 0.85)));
+    const sunColor = sun.map((t) => t * 1.2 * exposure);
+    // [DAY/NIGHT] The moon's light crosses the same air (so it rises orange
+    // too), times how much of it is lit. It fades in after sunset.
+    const moonT = sunTransmittance(moonDir, cameraHeight, betaM);
+    const moonLight = MOON_LIGHT.map((c, i) => c * moonT[i] * moonIllumination * light.nightFade);
+    const moonUp = Math.min(Math.max(moonDir[1] * 3, 0), 1);
+    this.params = {
+      betaR: RAYLEIGH_BETA, betaM,
+      sunColor,                                             // the sun's disc
+      lightColor: light.useMoon ? moonLight : sunColor,     // [DAY/NIGHT] the main light
+      nightSky: NIGHT_SKY.map((c, i) => light.night * (c + MOONLIT_SKY[i] * moonIllumination * moonUp)),
+      moonDisc: moonT.map((t) => t * 0.9 * (0.35 + 0.65 * light.night)),
+      night: light.night,
+    };
 
     const key = [...sunDir.map((v) => v.toFixed(4)), Math.round(cameraHeight / 250), visibilityKm].join();
     cameraHeight = Math.round(cameraHeight / 250) * 250; // the height the texture is made for
@@ -369,15 +474,22 @@ export class Atmosphere {
     gl.uniform1i(u.uAtmosphere, enabled ? 1 : 0);
     gl.uniform3fv(u.uBetaR, this.params.betaR);
     gl.uniform1f(u.uBetaM, this.params.betaM);
-    gl.uniform3fv(u.uSunColor, this.params.sunColor);
+    gl.uniform3fv(u.uSunColor, this.params.lightColor); // [DAY/NIGHT] was sunColor
+    gl.uniform3fv(u.uNightSky, this.params.nightSky);   // [DAY/NIGHT]
   }
 
   // Draw the sky behind everything (call first, depth test off).
-  drawSky(inverseViewProj, cameraPos, sunDir) {
+  drawSky(inverseViewProj, cameraPos, sunDir, { moonDir, starMatrix, time }) { // [DAY/NIGHT] moon, stars
     const gl = this.gl;
     const { p, u } = this.skyProgram;
     gl.useProgram(p);
     this.setUniforms(u, true);
+    gl.uniform3fv(u.uSunDisc, this.params.sunColor);
+    gl.uniform3fv(u.uMoonDir, moonDir);
+    gl.uniform3fv(u.uMoonDisc, this.params.moonDisc);
+    gl.uniformMatrix3fv(u.uStarMatrix, false, starMatrix);
+    gl.uniform1f(u.uNight, this.params.night);
+    gl.uniform1f(u.uTime, time);
     gl.uniformMatrix4fv(u.uInverseViewProj, false, inverseViewProj);
     gl.uniform3fv(u.uCameraPos, cameraPos);
     gl.uniform3fv(u.uSunDir, sunDir);

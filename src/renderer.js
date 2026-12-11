@@ -157,6 +157,22 @@
 //   less sunlight where a cloud is between the point and the sun.
 // =============================================================================
 //
+// =============================================================================
+// [DAY/NIGHT] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: render() turned the two sun sliders into the sun direction, and
+//   the sun lit everything.
+// NOW: main.js passes the sun, the moon and the stars' rotation (from the
+//   time of day, daynight.js). mainLight() picks the light: the sun by day,
+//   the moon by night. "uSunDir"/"uSunColor" in the terrain, water and cloud
+//   shaders now mean that MAIN light (so the moon casts shadows, makes
+//   glints on the water and lights the clouds). The sky still gets the real
+//   sun (its disc, the sky texture), plus the moon and the stars.
+//   The shadow map follows the main light in 0.25 degree steps: with the
+//   clock running, the sun moves all the time, and the shadow map is
+//   rebuilt only when it has moved a visible amount.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -173,6 +189,7 @@ import { TerrainShadows } from './shadows.js'; // [SHADOWS]
 import { buildWaterBounds } from './water.js'; // [WATER]
 import { Atmosphere, ATMOSPHERE_GLSL } from './atmosphere.js'; // [ATMOSPHERE]
 import { Clouds, CLOUD_GLSL, CLOUD_UNIFORMS } from './clouds.js'; // [CLOUDS]
+import { mainLight, anglesOf, sunFromAngles } from './daynight.js'; // [DAY/NIGHT]
 import { DETAIL_GLSL, DETAIL_WAVELENGTH, MAX_DETAIL_OCTAVES, EXTRA_NORMAL_OCTAVES, detailBound } from './detail.js'; // [DETAIL NOISE]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
@@ -393,6 +410,7 @@ uniform bool uUseErosionMap;
 uniform sampler2D uErosionMap;  // RG8: R = water flow, G = sediment (erosion.js)
 uniform float uErosionScale;    // erosion-map texels per heightmap texel
 uniform bool uShowErosion;      // debug view
+uniform float uDaylight;        // [DAY/NIGHT] atmosphere off: 1 day .. small at night
 // [ATMOSPHERE] uAtmosphere, uSkyLut, uSunColor, skyColor(), skyAmbient(),
 // aerialPerspective(): see atmosphere.js.
 ${ATMOSPHERE_GLSL}
@@ -609,7 +627,8 @@ void main() {
   // NOW: sunlight coloured by the air it crossed, ambient = the average sky.
   vec3 lit;
   if (uAtmosphere) lit = albedo * (uSunColor * diffuse + skyAmbient() * 0.6);
-  else lit = albedo * (vec3(1.0, 0.95, 0.85) * diffuse + vec3(0.25, 0.30, 0.40));
+  else lit = albedo * (vec3(1.0, 0.95, 0.85) * diffuse * uDaylight +            // [DAY/NIGHT] * uDaylight
+                       vec3(0.25, 0.30, 0.40) * mix(0.1, 1.0, uDaylight));
   bool debugView = uChunkTint != vec3(0.0) || uShowWeights || uShowErosion;
 
   // [ATMOSPHERE] BEFORE: always the distance fog below. NOW: aerial perspective.
@@ -914,7 +933,8 @@ export class TerrainRenderer {
                         // [EROSION]
                         'uUseErosionMap', 'uErosionMap', 'uErosionScale', 'uShowErosion',
                         // [ATMOSPHERE]
-                        'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor',
+                        'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky',
+                        'uDaylight', // [DAY/NIGHT]
                         ...CLOUD_UNIFORMS]) { // [CLOUDS]
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
@@ -959,7 +979,7 @@ export class TerrainRenderer {
                         'uHeightmap', 'uWaterMap', 'uWaterScale', 'uSeaLevel',
                         'uCameraPos', 'uSunDir', 'uFogColor', 'uFogDensity', 'uTime',
                         'uShadows', 'uShadowMap', 'uShadowScale',
-                        'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', // [ATMOSPHERE]
+                        'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky', // [ATMOSPHERE] [DAY/NIGHT]
                         ...CLOUD_UNIFORMS]) { // [CLOUDS]
       this.waterUniforms[name] = gl.getUniformLocation(this.waterProgram, name);
     }
@@ -1262,8 +1282,8 @@ export class TerrainRenderer {
   //   (tintMode 'materials' shows the weights)
   // [SHADOWS] options:
   //   shadows:         false = no shadows, like before
-  //   sunElevation:    degrees above the horizon
-  //   sunAzimuth:      degrees around the vertical axis
+  //   sunElevation:    degrees above the horizon      } [DAY/NIGHT] used only
+  //   sunAzimuth:      degrees around the vertical axis } without sunDir
   //   shadowSoftness:  penumbra width (bigger = softer edges)
   // [WATER] options:
   //   water:           false = no water pass
@@ -1279,6 +1299,7 @@ export class TerrainRenderer {
            shadows, sunElevation, sunAzimuth, shadowSoftness, // [SHADOWS]
            water, seaLevel, time, // [WATER]
            atmosphere, visibility, // [ATMOSPHERE]
+           sunDir: givenSunDir, moonDir = [0, -1, 0], moonIllumination = 0, starMatrix, // [DAY/NIGHT]
            clouds, cloudCoverage, cloudBase, cloudThickness, cloudSize, cloudDensity, // [CLOUDS]
            cloudWind, cloudResolution }) {
     const gl = this.gl;
@@ -1414,15 +1435,27 @@ export class TerrainRenderer {
 
     // [SHADOWS] BEFORE: the sun was always normalize([0.5, 0.6, 0.3]).
     // NOW: from elevation and azimuth (angles -> a direction).
-    const el = sunElevation * Math.PI / 180, az = sunAzimuth * Math.PI / 180;
-    const sunDir = [Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)];
+    // [DAY/NIGHT] ...or given directly (the clock in main.js).
+    const sunDir = givenSunDir || sunFromAngles(sunElevation, sunAzimuth);
+    // [DAY/NIGHT] The MAIN light: the sun, or the moon at night.
+    const light = mainLight(sunDir, moonDir);
+    const lightDir = light.dir;
+    // Atmosphere off: a simple brightness instead of the light colours.
+    const sunUp = Math.min(Math.max((sunDir[1] * 57.3 + 2) / 7, 0), 1);
+    const daylight = light.useMoon ? 0.15 * moonIllumination * light.nightFade : sunUp;
     // [SHADOWS] Rebuild the shadow map if the sun, height or terrain changed.
     // (Done before drawing the terrain: it uses its own framebuffer.)
+    // [DAY/NIGHT] For the main light, rounded to 0.25 degree steps (fewer
+    // rebuilds while the clock runs) and at least 1 degree up (the march
+    // needs to go up; below that the light is ~black anyway).
     let shadowRebuilt = false;
     if (shadows) {
+      const { elevation, azimuth } = anglesOf(lightDir);
+      const step = (v) => Math.round(v * 4) / 4;
       shadowRebuilt = this.shadows.update({
         heightmap: this.heightmap, gridSize: this.gridSize, cellSize: this.cellSize,
-        heightScale, sunDir, softness: shadowSoftness, terrainVersion: this.terrainVersion,
+        heightScale, sunDir: sunFromAngles(Math.max(step(elevation), 1), step(azimuth)),
+        softness: shadowSoftness, terrainVersion: this.terrainVersion,
       });
     }
 
@@ -1437,7 +1470,8 @@ export class TerrainRenderer {
     const toCamera = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, cameraPos[0], cameraPos[1], cameraPos[2], 1];
     const inverseViewProjFromCamera = invert(multiply(viewProj, toCamera));
     if (atmosphere) {
-      skyRebuilt = this.atmosphere.update({ sunDir, cameraHeight: cameraPos[1], visibilityKm: visibility });
+      skyRebuilt = this.atmosphere.update({ sunDir, cameraHeight: cameraPos[1], visibilityKm: visibility,
+                                            moonDir, moonIllumination, light }); // [DAY/NIGHT]
     }
 
     // [CLOUDS] Draw the scene into our own framebuffer (see clouds.js). Done
@@ -1455,7 +1489,10 @@ export class TerrainRenderer {
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     }
 
-    if (atmosphere) this.atmosphere.drawSky(inverseViewProjFromCamera, [0, 0, 0], sunDir);
+    if (atmosphere) {
+      this.atmosphere.drawSky(inverseViewProjFromCamera, [0, 0, 0], sunDir,
+                              { moonDir, starMatrix: starMatrix || [1, 0, 0, 0, 1, 0, 0, 0, 1], time }); // [DAY/NIGHT]
+    }
 
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.uniforms.uViewProj, false, viewProj);
@@ -1464,7 +1501,8 @@ export class TerrainRenderer {
     if (this.clouds.noise) this.clouds.setUniforms(this.uniforms, cloudSettings); // [CLOUDS] shadows
     gl.uniform3fv(this.uniforms.uCameraPos, cameraPos);
     gl.uniform1f(this.uniforms.uHeightScale, heightScale);
-    gl.uniform3fv(this.uniforms.uSunDir, sunDir); // [SHADOWS] was normalize([0.5, 0.6, 0.3])
+    gl.uniform3fv(this.uniforms.uSunDir, lightDir); // [SHADOWS] was normalize([0.5, 0.6, 0.3]) [DAY/NIGHT] was sunDir
+    gl.uniform1f(this.uniforms.uDaylight, daylight); // [DAY/NIGHT]
     gl.uniform3fv(this.uniforms.uFogColor, fog);
     // [WORLD SIZE] Was a fixed 0.0006 (tuned for 1024 m). Scaling it with the
     // world keeps the far edge hazy at any size. Haze with distance is also
@@ -1622,7 +1660,7 @@ export class TerrainRenderer {
       gl.uniform1f(u.uSeaLevel, seaLevel);
       gl.uniform1f(u.uWaterScale, this.waterMap ? (this.waterSize - 1) / (this.gridSize - 1) : 0);
       gl.uniform3fv(u.uCameraPos, cameraPos);
-      gl.uniform3fv(u.uSunDir, sunDir);
+      gl.uniform3fv(u.uSunDir, lightDir); // [DAY/NIGHT] was sunDir
       gl.uniform3fv(u.uFogColor, fog);
       gl.uniform1f(u.uFogDensity, 1.0 / worldSize);
       gl.uniform1f(u.uTime, time);
@@ -1662,7 +1700,7 @@ export class TerrainRenderer {
     // [CLOUDS] March the clouds and put scene + clouds on the canvas.
     if (cloudSettings.enabled) {
       this.clouds.finish({
-        inverseViewProj: inverseViewProjFromCamera, cameraPos, sunDir,
+        inverseViewProj: inverseViewProjFromCamera, cameraPos, sunDir: lightDir, // [DAY/NIGHT] was sunDir
         maxDistance: Math.max(40000, worldSize), settings: cloudSettings,
         atmosphere: { enabled: atmosphere, object: this.atmosphere },
         fogColor: fog, fogDensity: 1.0 / worldSize,
@@ -1686,6 +1724,7 @@ export class TerrainRenderer {
       shadowSize: this.shadows.size,
       skyRebuilt,      // [ATMOSPHERE] true in frames where the sky texture was rebuilt
       cloudImage: cloudSettings.enabled ? [this.clouds.cloudWidth, this.clouds.cloudHeight] : null, // [CLOUDS]
+      lightIsMoon: light.useMoon, // [DAY/NIGHT]
     };
   }
 

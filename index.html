@@ -162,6 +162,20 @@
 
     <!-- [SHADOWS] sun direction + shadow map -->
     <h2>Sun &amp; shadows</h2>
+    <!-- [DAY/NIGHT] the clock moves the sun (and moon, stars) -->
+    <label class="check"><input id="clock" type="checkbox" checked> Day/night clock <kbd>Y</kbd></label>
+    <label>Time of day <input id="timeOfDay" type="range" min="0" max="24" step="0.05" value="16"><output></output></label>
+    <label>Day length (min, 0 = stop) <input id="dayLength" type="range" min="0" max="30" step="0.5" value="6"><output></output></label>
+    <label>Latitude (°) <input id="latitude" type="range" min="-80" max="80" step="1" value="45"><output></output></label>
+    <label>Season
+      <select id="dayOfYear">
+        <option value="80">Spring equinox</option>
+        <option value="172" selected>Summer solstice</option>
+        <option value="266">Autumn equinox</option>
+        <option value="355">Winter solstice</option>
+      </select>
+    </label>
+    <label>Moon phase (0.5 = full) <input id="moonPhase" type="range" min="0" max="1" step="0.01" value="0.45"><output></output></label>
     <label class="check"><input id="shadows" type="checkbox" checked> Shadows <kbd>H</kbd></label>
     <label>Sun elevation (°) <input id="sunElevation" type="range" min="1" max="90" step="0.5" value="20"><output></output></label>
     <label>Sun azimuth (°) <input id="sunAzimuth" type="range" min="0" max="360" step="1" value="31"><output></output></label>
@@ -204,7 +218,8 @@
       Erosion: toggle R with a low sun; Tint: Erosion shows where water ran.<br>
       Water: drag Sea level; fly low over a lake towards the sun for glints.<br>
       Atmosphere: 32 km world, Sun elevation 3°, toggle K; drop Visibility for haze.<br>
-      Clouds: Height 1500 m and Cloud base 1000 m, fly up through them (E); toggle U.
+      Clouds: Height 1500 m and Cloud base 1000 m, fly up through them (E); toggle U.<br>
+      Day/night: drag Time of day to 21:00 for dusk, 23:00 for moonlight and stars; Y stops the clock.
     </div>
   </div>
 

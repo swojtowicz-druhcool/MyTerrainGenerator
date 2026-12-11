@@ -379,7 +379,7 @@ export class Clouds {
     this.gl = gl;
     this.march = program(gl, FULLSCREEN_VERTEX_SHADER, CLOUD_FRAGMENT_SHADER(ATMOSPHERE_GLSL),
       ['uSceneDepth', 'uInverseViewProj', 'uCameraPos', 'uSunDir', 'uMaxDistance',
-       'uFogColor', 'uFogDensity', 'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', ...CLOUD_UNIFORMS]);
+       'uFogColor', 'uFogDensity', 'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky', ...CLOUD_UNIFORMS]);
     this.composite = program(gl, FULLSCREEN_VERTEX_SHADER, COMPOSITE_FRAGMENT_SHADER, ['uScene', 'uCloudImage', 'uCloudTexel']);
     this.vao = gl.createVertexArray();
     this.width = 0; this.height = 0; this.scale = 0;

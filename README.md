@@ -35,6 +35,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 4g | `src/shadows.js` | Shadows: a GPU pass that walks the heightmap towards the sun, into a shadow texture |
 | 4h | `src/atmosphere.js` | Atmospheric scattering: the sky texture, sunlight colour, aerial perspective, the sky shader |
 | 4i | `src/clouds.js` | Volumetric clouds: 3D noise, the ray march, the scene framebuffer, compositing |
+| 4j | `src/daynight.js` | Day/night: sun and moon positions from time, latitude and season; star rotation; which light is the main one |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -79,6 +80,59 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 13 (done): day/night cycle
+
+Every change is tagged **`[DAY/NIGHT]`**. The new file `src/daynight.js` opens
+with an explanation.
+
+* **The sun from a clock**, like on the real Earth. The time of day gives the
+  **hour angle** (15° per hour). The season gives the **declination** (the
+  23.44° axis tilt moves the sun's daily circle north and south). The
+  **latitude** tilts that circle against your horizon:
+  `sin(elevation) = sin(lat)·sin(decl) + cos(lat)·cos(decl)·cos(hour angle)`.
+  So it rises in the north-east on a summer morning, stands due south at noon,
+  and at latitude 80 in summer it never sets.
+* **The moon** follows the same path, lagging behind the sun by its **phase**:
+  a full moon (0.5) rises at sunset. How much of it is lit is
+  `(1 − cos(phase angle)) / 2`.
+* **The main light**: the sun by day, the **moon** once the sun is 1° below the
+  horizon. The switch happens while both are dark, so nothing pops. Moonlight
+  is dim and bluish, crosses the same air (a rising moon is orange), and casts
+  shadows, glints on the water and lights the clouds: the terrain, water and
+  cloud shaders didn't change, they just get a different light.
+* **The night sky**: single scattering goes black once the sun is well down,
+  so a small **night-sky colour** (airglow, starlight, scattered moonlight) is
+  added to the sky, the haze and the ambient light. **Stars**: the celestial
+  sphere is cut into cells, a few hold a star, and they **turn around the
+  celestial pole** with the time (a rotation matrix from `daynight.js`) and
+  twinkle. **The moon's disc** is shaded as a sphere lit from the sun's side,
+  which gives the crescent, half and full phases for free.
+* **Exposure**: our eyes adapt to the dark much more than the daytime auto
+  exposure allowed, so its limit rises from 4× to 12× during twilight.
+* **Shadows while the clock runs**: the sun moves all the time, so the shadow
+  map follows the light in 0.25° steps (a few rebuilds per second), not every frame.
+
+| Where | What changed |
+|-------|--------------|
+| `src/daynight.js` | **New.** `celestial` (sun, moon, phase, star matrix), `mainLight`, `sunFromAngles`/`anglesOf` |
+| `src/atmosphere.js` | Main-light colour (sun or moon), night-sky colour in `skyColor`/`skyAmbient`, exposure up to 12× in twilight; the sky shader draws stars, the moon (phase, maria, glow) |
+| `src/renderer.js` | Sun/moon/stars passed in; `uSunDir`/`uSunColor` = the main light for terrain, water, clouds; shadow map follows it in 0.25° steps; atmosphere off: a simple daylight factor |
+| `src/main.js`, `index.html` | Clock (Y), time of day (hh:mm), day length, latitude, season, moon phase; the sun sliders show the sun's position while the clock runs |
+
+Things to try:
+
+* Day length 1 min: watch shadows swing round and the sky go through sunset,
+  twilight and night.
+* Time 21:00 and later: stars, a moonlit sky, moon glints on the lakes, bluish
+  moonlit clouds. Moon phase 0.5 for a full moon, 0.15 for a crescent, 0 for a
+  dark night.
+* Latitude 80 + summer: the midnight sun. Latitude 0: it rises straight up and
+  sets fast.
+* Winter solstice at latitude 45: a low sun all day, long shadows.
+* Ideas to go further: precompute the sky for the moon as well (a moonlit sky
+  with real scattering), real star catalogues and constellations, a Milky Way,
+  a city-light glow, wet/dewy colours at dawn.
 
 ## Step 12 (done): clouds
 
@@ -669,11 +723,13 @@ Recommended order:
     instead of fog.
 12. ✅ **Clouds**. Volumetric, ray-marched through 3D noise, lit by marching
     towards the sun; the scene goes through a framebuffer with a depth texture.
-13. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+13. ✅ **Day/night cycle**. Sun and moon from time, latitude and season; the
+    moon lights the night; stars turn around the pole.
+14. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't
    available in WebGL/WebGPU.
 
-Other directions worth exploring: a day/night cycle, infinite/streaming
+Other directions worth exploring: weather (rain, snow cover), infinite/streaming
 terrain (a natural fit with chunks).
