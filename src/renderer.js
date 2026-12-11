@@ -33,6 +33,20 @@
 //   Uint16 index). Vertex buffers and shaders are unchanged.
 // =============================================================================
 //
+// =============================================================================
+// [GPU HEIGHTMAP] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: each chunk had a vertex buffer of finished vertices (position +
+//   normal, 24 bytes each), built on the CPU. The vertex shader just passed
+//   them through.
+// NOW: the heights live in ONE texture (4 bytes per height). All chunks share
+//   ONE tiny grid mesh of (x, z) coordinates. The VERTEX SHADER does what
+//   mesh.js used to do: it looks up the height with texelFetch(), builds the
+//   position, and computes the normal from the neighbouring heights.
+//   Drawing a chunk = "set uChunkOrigin, drawElements": no VAO switching.
+//   Height scale is a uniform, so changing it is instant.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -45,19 +59,58 @@ import { extractFrustumPlanes, boxInFrustum } from './frustum.js'; // [FRUSTUM C
 import { invert, transformPoint } from './math.js';
 import { selectLevels } from './lod.js'; // [GEOMIPMAPPING]
 
+// [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
+//
+//   layout(location = 0) in vec3 aPosition;
+//   layout(location = 1) in vec3 aNormal;
+//   void main() {
+//     vWorldPos = aPosition;  vNormal = aNormal;
+//     gl_Position = uViewProj * vec4(aPosition, 1.0);
+//   }
+//
+// NOW the only input is the vertex's (x, z) inside its chunk. The rest is
+// computed here, on the GPU, for every vertex, every frame. (It's the same
+// maths mesh.js used to do on the CPU.)
 const VERTEX_SHADER = `#version 300 es
-layout(location = 0) in vec3 aPosition;
-layout(location = 1) in vec3 aNormal;
+layout(location = 0) in vec2 aGridPos;   // (x, z) inside the chunk, 0..chunkQuads
 
-uniform mat4 uViewProj;   // world space -> clip space
+uniform mat4 uViewProj;           // world space -> clip space
+uniform highp sampler2D uHeightmap; // R32F: one height (0..1) per texel
+uniform ivec2 uChunkOrigin;       // first texel of this chunk
+uniform int uGridSize;            // heightmap width/height in texels
+uniform float uCellSize;          // metres between texels
+uniform float uHalfWorld;         // half the world size, to centre it
+uniform float uHeightScale;       // metres for height 1.0
 
 out vec3 vWorldPos;
 out vec3 vNormal;
 
+// Height in metres of texel g, clamped to the edge of the map.
+float heightAt(ivec2 g) {
+  g = clamp(g, ivec2(0), ivec2(uGridSize - 1));
+  return texelFetch(uHeightmap, g, 0).r * uHeightScale;
+}
+
 void main() {
-  vWorldPos = aPosition;
-  vNormal = aNormal;
-  gl_Position = uViewProj * vec4(aPosition, 1.0);
+  // Which texel of the whole heightmap is this vertex?
+  ivec2 g = uChunkOrigin + ivec2(aGridPos);
+
+  // Position: grid coordinates -> metres, height from the texture.
+  vec3 pos = vec3(float(g.x) * uCellSize - uHalfWorld,
+                  heightAt(g),
+                  float(g.y) * uCellSize - uHalfWorld);
+
+  // Normal from central differences: the heights left/right and up/down of
+  // this vertex (was in mesh.js). Neighbours in OTHER chunks are just other
+  // texels, so normals match across chunk borders automatically.
+  float hL = heightAt(g - ivec2(1, 0));
+  float hR = heightAt(g + ivec2(1, 0));
+  float hD = heightAt(g - ivec2(0, 1));
+  float hU = heightAt(g + ivec2(0, 1));
+  vNormal = normalize(vec3(hL - hR, 2.0 * uCellSize, hD - hU));
+
+  vWorldPos = pos;
+  gl_Position = uViewProj * vec4(pos, 1.0);
 }
 `;
 
@@ -168,7 +221,9 @@ export class TerrainRenderer {
     this.program = createProgram(gl, VERTEX_SHADER, FRAGMENT_SHADER);
     this.uniforms = {};
     for (const name of ['uViewProj', 'uCameraPos', 'uHeightScale', 'uSunDir',
-                        'uFogColor', 'uFogDensity', 'uWireframe', 'uChunkTint']) {
+                        'uFogColor', 'uFogDensity', 'uWireframe', 'uChunkTint',
+                        // [GPU HEIGHTMAP]
+                        'uHeightmap', 'uChunkOrigin', 'uGridSize', 'uCellSize', 'uHalfWorld']) {
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
 
@@ -178,6 +233,13 @@ export class TerrainRenderer {
     this.chunks = [];
     this.triangleIndexBuffer = gl.createBuffer();
     this.lineIndexBuffer = gl.createBuffer();
+
+    // [GPU HEIGHTMAP] Created once and reused for every terrain:
+    // the heightmap texture, and ONE VAO + vertex buffer holding the grid
+    // that all chunks share. (Replaces the per-chunk VAOs from [CHUNKS].)
+    this.heightmap = gl.createTexture();
+    this.gridVao = gl.createVertexArray();
+    this.gridBuffer = gl.createBuffer();
 
     // [FRUSTUM CULLING] Debug lines: one dynamic buffer refilled every frame.
     this.lineProgram = createProgram(gl, LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER);
@@ -207,8 +269,19 @@ export class TerrainRenderer {
 
   // Upload a chunked terrain from mesh.js to the GPU. Called whenever the
   // terrain changes. Throws if the GPU ran out of memory.
-  uploadTerrain(terrain) {
+  // [GPU HEIGHTMAP] Now also takes the heightfield, to upload as a texture.
+  uploadTerrain(terrain, heightfield) {
     const gl = this.gl;
+
+    // [GPU HEIGHTMAP] A texture can't be bigger than the GPU allows (often
+    // 8192 or 16384). Check BEFORE touching anything, so a refused terrain
+    // leaves the previous one on screen.
+    const size = heightfield.size;
+    const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    if (size > maxTextureSize) {
+      throw new Error(`This GPU's largest texture is ${maxTextureSize}², too small for ${size}².`);
+    }
+
     this.deleteChunks();
 
     // [CHUNKS] The index buffers are shared by all chunks. The
@@ -225,27 +298,54 @@ export class TerrainRenderer {
     this.lod = terrain.lod;
     this.chunksPerSide = terrain.chunksPerSide;
 
-    // [CHUNKS] One vertex buffer + one VAO per chunk. This is the same setup
-    // the brute-force version did once, now done once per chunk.
-    const stride = 6 * 4; // 6 floats per vertex, 4 bytes each
-    for (const chunk of terrain.chunks) {
-      const vao = gl.createVertexArray();
-      const vbo = gl.createBuffer();
-      gl.bindVertexArray(vao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      gl.bufferData(gl.ARRAY_BUFFER, chunk.vertexData, gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0); // position: 3 floats at byte 0
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
-      gl.enableVertexAttribArray(1); // normal: 3 floats at byte 12
-      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 3 * 4);
-      gl.bindVertexArray(null);
+    // =========================================================================
+    // [GPU HEIGHTMAP] BEFORE: one vertex buffer + one VAO per chunk, each full
+    // of positions and normals:
+    //
+    //     for (const chunk of terrain.chunks) {
+    //       const vao = gl.createVertexArray(), vbo = gl.createBuffer();
+    //       gl.bufferData(gl.ARRAY_BUFFER, chunk.vertexData, gl.STATIC_DRAW);
+    //       ...position at location 0, normal at location 1
+    //     }
+    //
+    // NOW: (1) the heights go into ONE texture, (2) ONE small grid of (x, z)
+    // coordinates is shared by every chunk, and (3) a chunk is just data:
+    // where it is in the heightmap. No per-chunk GPU objects at all.
+    // =========================================================================
 
-      // Keep only what rendering needs: GPU handles + bounding box. The CPU
-      // copy of the vertices (chunk.vertexData) can now be garbage collected.
+    // (1) The heightmap texture. R32F = one 32-bit float per texel ("red"
+    // channel only), exactly the Float32Array from heightfield.js.
+    gl.bindTexture(gl.TEXTURE_2D, this.heightmap);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, size, size, 0, gl.RED, gl.FLOAT, heightfield.heights);
+    // We read exact texels with texelFetch(), so no filtering or mipmaps.
+    // (Float textures can't be filtered in WebGL2 without an extension anyway.)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.gridSize = size;
+    this.cellSize = terrain.cellSize;
+    this.halfWorld = terrain.halfWorld;
+
+    // (2) The shared grid: 2 unsigned bytes per vertex, read by the shader as
+    // vec2 aGridPos. vertexAttribPointer converts the bytes to floats.
+    gl.bindVertexArray(this.gridVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.gridBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, terrain.gridCoords, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.UNSIGNED_BYTE, false, 0, 0);
+    gl.bindVertexArray(null);
+
+    // (3) Chunks: no GPU objects, just where they are and what they need.
+    for (const chunk of terrain.chunks) {
       this.chunks.push({
-        vao, vbo, min: chunk.min, max: chunk.max,
+        // [GPU HEIGHTMAP] first texel of this chunk in the heightmap
+        origin: [chunk.cx * terrain.chunkQuads, chunk.cz * terrain.chunkQuads],
+        min: chunk.min, max: chunk.max,
+        minH: chunk.minH, maxH: chunk.maxH, // [GPU HEIGHTMAP] box heights, 0..1
         tint: debugTint(chunk.cx, chunk.cz),
-        errors: chunk.errors,      // [GEOMIPMAPPING] metres of error per level
+        errors: chunk.errors,      // [GEOMIPMAPPING] error per level (0..1 units)
         level: 0, stitchMask: 0,   // [GEOMIPMAPPING] chosen every frame
       });
     }
@@ -253,9 +353,10 @@ export class TerrainRenderer {
   }
 
   deleteChunks() {
-    const gl = this.gl;
-    for (const c of this.chunks) { gl.deleteVertexArray(c.vao); gl.deleteBuffer(c.vbo); }
+    // [GPU HEIGHTMAP] BEFORE: deleted every chunk's VAO and vertex buffer.
+    // NOW: chunks own no GPU objects; the texture and grid buffer are reused.
     this.chunks = [];
+    this.chunksPerSide = 0; // so LOD selection never looks for missing chunks
   }
 
   // WebGL doesn't throw on errors: you have to ask. bufferData reports
@@ -319,6 +420,12 @@ export class TerrainRenderer {
     // =========================================================================
     const cullStart = performance.now();
     const planes = extractFrustumPlanes(cullViewProj);
+    // [GPU HEIGHTMAP] Box heights are stored 0..1; scale them to metres now,
+    // so the Height slider works without rebuilding anything.
+    for (const chunk of this.chunks) {
+      chunk.min[1] = chunk.minH * heightScale;
+      chunk.max[1] = chunk.maxH * heightScale;
+    }
     const visible = [];
     for (const chunk of this.chunks) {
       chunk.visible = !culling || boxInFrustum(planes, chunk.min, chunk.max);
@@ -333,7 +440,8 @@ export class TerrainRenderer {
     // =========================================================================
     const lodStart = performance.now();
     if (lod) {
-      selectLevels(this.chunks, this.chunksPerSide, lodCameraPos, pixelsPerRadian, maxPixelError, stitch);
+      selectLevels(this.chunks, this.chunksPerSide, lodCameraPos, pixelsPerRadian, maxPixelError, stitch,
+                   heightScale); // [GPU HEIGHTMAP] errors are 0..1 now
     } else {
       for (const chunk of this.chunks) { chunk.level = 0; chunk.stitchMask = 0; }
     }
@@ -349,6 +457,19 @@ export class TerrainRenderer {
     // world keeps the far edge hazy at any size. Haze with distance is also
     // what makes big landscapes READ as big ("aerial perspective").
     gl.uniform1f(this.uniforms.uFogDensity, 1.0 / worldSize);
+
+    // [GPU HEIGHTMAP] The heightmap on texture unit 0, and what the vertex
+    // shader needs to turn texel coordinates into metres.
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.heightmap);
+    gl.uniform1i(this.uniforms.uHeightmap, 0);
+    gl.uniform1i(this.uniforms.uGridSize, this.gridSize);
+    gl.uniform1f(this.uniforms.uCellSize, this.cellSize);
+    gl.uniform1f(this.uniforms.uHalfWorld, this.halfWorld);
+
+    // [GPU HEIGHTMAP] BEFORE: each chunk bound its own VAO inside the loop.
+    // NOW: every chunk uses the same grid, so bind it once for all of them.
+    gl.bindVertexArray(this.gridVao);
 
     let drawCalls = 0;
 
@@ -378,7 +499,9 @@ export class TerrainRenderer {
                    : tintMode === 'lod' ? LOD_COLORS[chunk.level % LOD_COLORS.length] // [GEOMIPMAPPING]
                    : NO_TINT;
         gl.uniform3fv(this.uniforms.uChunkTint, tint);
-        gl.bindVertexArray(chunk.vao);                                   // this chunk's vertices
+        // [GPU HEIGHTMAP] BEFORE: gl.bindVertexArray(chunk.vao) (this chunk's
+        // vertices). NOW: just tell the shader which part of the heightmap.
+        gl.uniform2i(this.uniforms.uChunkOrigin, chunk.origin[0], chunk.origin[1]);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.triangleIndexBuffer); // shared indices
 
         // [GEOMIPMAPPING] Which slice of the shared index buffer to draw.
@@ -400,9 +523,9 @@ export class TerrainRenderer {
     if (drawMode === 'wire' || drawMode === 'both') {
       gl.uniform1i(this.uniforms.uWireframe, 1);
       // [CHUNKS] Same loop for the wireframe, with the shared line indices.
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.lineIndexBuffer);
       for (const chunk of visible) {
-        gl.bindVertexArray(chunk.vao);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.lineIndexBuffer);
+        gl.uniform2i(this.uniforms.uChunkOrigin, chunk.origin[0], chunk.origin[1]); // [GPU HEIGHTMAP]
         // [GEOMIPMAPPING] Same idea: this chunk's variant of the line indices.
         const variant = this.lod.variants[chunk.level][chunk.stitchMask];
         gl.drawElements(gl.LINES, variant.lineCount, gl.UNSIGNED_SHORT, variant.lineOffset * 2);

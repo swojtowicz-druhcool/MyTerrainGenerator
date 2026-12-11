@@ -17,12 +17,25 @@ const statusEl = document.getElementById('status');
 const renderer = new TerrainRenderer(canvas);
 const camera = new FlyCamera(canvas);
 
+// [GPU HEIGHTMAP] The heightmap is one texture, so the grid can't be bigger
+// than the GPU's largest texture. Grey out sizes it can't handle.
+{
+  const maxTextureSize = renderer.gl.getParameter(renderer.gl.MAX_TEXTURE_SIZE);
+  for (const option of document.querySelectorAll('#size option')) {
+    if (parseInt(option.value, 10) > maxTextureSize) {
+      option.disabled = true;
+      option.textContent += ` (GPU max ${maxTextureSize})`;
+    }
+  }
+}
+
 // ---- UI ----
 const $ = (id) => document.getElementById(id);
 const params = {};
 let genStats = '';
 let totalTriangles = 1; // [GEOMIPMAPPING] full-detail count, for the "% drawn" stat
 let busy = false, pending = false;
+let lastGoodSize = 0;
 
 // [FRUSTUM CULLING] When "freeze" is on, culling keeps using the camera
 // matrix from the moment you froze it, while you fly somewhere else to look.
@@ -82,17 +95,21 @@ async function regenerate() {
     }
     const t1 = performance.now();
     // [CHUNKS] Build chunks instead of one big mesh.
-    const terrain = buildChunkedTerrain(cachedHeightfield, params.worldSize, params.heightScale, params.chunkQuads);
+    // [GPU HEIGHTMAP] No heightScale here any more: heights stay 0..1 and the
+    // shader scales them, so the Height slider doesn't rebuild anything.
+    const terrain = buildChunkedTerrain(cachedHeightfield, params.worldSize, params.chunkQuads);
     const t2 = performance.now();
-    renderer.uploadTerrain(terrain);
+    renderer.uploadTerrain(terrain, cachedHeightfield); // [GPU HEIGHTMAP] + the heights, as a texture
     renderer.gl.finish(); // wait for the GPU so the upload time is honest
     const t3 = performance.now();
 
     camera.setWorldSize(params.worldSize); // [WORLD SIZE]
     totalTriangles = terrain.triangleCount;
 
-    const n = terrain.chunkQuads + 1;
-    const gpuBytes = terrain.chunks.length * n * n * 6 * 4 + terrain.triangleIndices.byteLength;
+    // [GPU HEIGHTMAP] BEFORE: chunks * n*n vertices * 24 bytes.
+    // NOW: 4 bytes per height texel + one tiny shared grid.
+    const gpuBytes = params.size * params.size * 4 + terrain.gridCoords.byteLength +
+                     terrain.triangleIndices.byteLength + terrain.lineIndices.byteLength;
     genStats =
       `vertices   ${terrain.vertexCount.toLocaleString()}\n` +
       `triangles  ${terrain.triangleCount.toLocaleString()}\n` +
@@ -102,9 +119,12 @@ async function regenerate() {
       `mesh       ${(t2 - t1).toFixed(0)} ms\n` +
       `upload     ${(t3 - t2).toFixed(0)} ms`;
     statusEl.textContent = '';
+    lastGoodSize = params.size;
   } catch (e) {
-    genStats = '';
     statusEl.textContent = e.message + ' Try a smaller size.';
+    cachedHeightfield = null; cachedKey = ''; // don't keep a heightfield the GPU refused
+    // The previous terrain is still on screen: put the size back to match it.
+    if (lastGoodSize) $('size').value = lastGoodSize;
     console.error(e);
   }
 
@@ -114,7 +134,8 @@ async function regenerate() {
 
 // Settings that only change how we draw, not what we draw: no rebuild.
 const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMode',
-                           'lod', 'maxPixelError', 'stitch']); // [GEOMIPMAPPING] last 3
+                           'lod', 'maxPixelError', 'stitch', // [GEOMIPMAPPING]
+                           'heightScale']);                   // [GPU HEIGHTMAP] instant now
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {

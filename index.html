@@ -33,7 +33,7 @@
   <canvas id="gl"></canvas>
 
   <div id="panel">
-    <h1>Heightfield terrain: GeoMipMapping</h1>
+    <h1>Heightfield terrain: GeoMipMapping + GPU heightmap</h1>
 
     <label>Grid size
       <select id="size">
@@ -42,8 +42,9 @@
         <option value="257" selected>257 × 257</option>
         <option value="513">513 × 513</option>
         <option value="1025">1025 × 1025</option>
-        <option value="2049">2049 × 2049 (8M tris, ~200 MB)</option>
-        <option value="4097">4097 × 4097 (33M tris, ~800 MB)</option>
+        <option value="2049">2049 × 2049 (8M tris, ~20 MB)</option>
+        <option value="4097">4097 × 4097 (33M tris, ~70 MB)</option>
+        <option value="8193">8193 × 8193 (134M tris, ~270 MB, slow to generate)</option>
       </select><span></span>
     </label>
     <!-- [WORLD SIZE] -->

@@ -23,10 +23,10 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 |------|------|--------------|
 | 1 | `src/noise.js` | Perlin noise + fBm: stack octaves of smooth noise into hill shapes |
 | 2 | `src/heightfield.js` | Sample fBm on an N×N grid → `Float32Array` of heights (0..1) |
-| 3 | `src/mesh.js` | Cut the grid into chunks: one vertex per grid point, two triangles per grid square, normals from neighbouring heights, a bounding box per chunk |
+| 3 | `src/mesh.js` | Cut the grid into chunks: a bounding box and LOD errors per chunk, and the one small grid all chunks share |
 | 4 | `src/frustum.js` | Frustum planes from the camera matrix, box-vs-frustum test |
 | 4b | `src/lod.js` | GeoMipMapping: index buffers per detail level, crack stitching, per-frame level choice |
-| 5 | `src/renderer.js` | Upload buffers, compile shaders, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
+| 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
 
@@ -70,6 +70,25 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 3 (done): heightmap on the GPU
+
+Every change is tagged **`[GPU HEIGHTMAP]`**.
+
+| Where | What changed |
+|-------|--------------|
+| `src/renderer.js` | The heights are uploaded once as an `R32F` texture. **The vertex shader** now does what `mesh.js` did: `texelFetch` the height, build the position, compute the normal from the 4 neighbouring texels. All chunks share ONE VAO with a tiny grid of (x, z) bytes; drawing a chunk is `uniform2i(uChunkOrigin)` + `drawElements` |
+| `src/mesh.js` | No more vertex arrays: per chunk only a bounding box (heights 0..1) and LOD errors |
+| `src/lod.js` | Errors are 0..1 now, multiplied by the height scale when choosing levels |
+| `src/main.js`, `index.html` | Height slider is instant (no rebuild); grid sizes above the GPU's `MAX_TEXTURE_SIZE` are greyed out; 8193² option |
+
+Before → after at 4097²: GPU memory ~400 MB → 67 MB, upload 750 ms → 110 ms.
+Vertex data went from 24 bytes per vertex (plus duplicated chunk borders) to
+4 bytes per height texel. That's what makes 8193² (134M triangles at full
+detail) fit, if your GPU supports 16384-wide textures; most desktop GPUs do.
+
+The cost moved to the GPU: every vertex now does 5 texture fetches per frame.
+LOD keeps that cheap, since only a few % of vertices are drawn.
 
 ## Step 2 (done): GeoMipMapping
 
@@ -138,7 +157,7 @@ Recommended order:
    lower resolution (every 2nd, 4th, 8th vertex…) and picks one by distance. You
    have to deal with **cracks** where neighbours differ, using edge stitching or skirts.
    Not outdated: it's still a clear, practical technique and a great lesson.
-3. **Move the heightmap to the GPU**. Store heights in a texture and have the
+3. ✅ **Move the heightmap to the GPU**. Store heights in a texture and have the
    vertex shader displace one reusable flat grid. This removes per-chunk vertex
    buffers and is how modern terrain renderers work.
 4. **Quadtree LOD → CDLOD** (Strugar, 2009). A quadtree picks node sizes by

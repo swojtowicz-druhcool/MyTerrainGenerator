@@ -49,72 +49,69 @@ import { buildLodIndexBuffers, computeLevelErrors } from './lod.js'; // [GEOMIPM
 //   The vertex data is unchanged: coarse levels just skip vertices.
 // =============================================================================
 
-export function buildChunkedTerrain(heightfield, worldSize, heightScale, chunkQuads) {
+// =============================================================================
+// [GPU HEIGHTMAP] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: for every chunk we built a Float32Array of vertices on the CPU:
+//   position (x, y, z) + normal (nx, ny, nz) = 24 bytes per vertex, plus
+//   duplicated border rows. At 4097x4097 that was ~400 MB, and building it
+//   was most of the "mesh" time.
+// NOW: no vertex data here at all. The heights go to the GPU as a texture
+//   (renderer.js), and the vertex shader turns grid coordinates into
+//   positions and normals. What's left for the CPU, per chunk:
+//     - which part of the heightmap it covers (cx, cz)
+//     - its bounding box, for culling           [FRUSTUM CULLING]
+//     - its error per detail level              [GEOMIPMAPPING]
+//   Heights are kept in the 0..1 range here (minH, maxH, errors) and only
+//   multiplied by the height scale when used, so the Height slider no longer
+//   needs a rebuild.
+// =============================================================================
+
+export function buildChunkedTerrain(heightfield, worldSize, chunkQuads) {
   const { size, heights } = heightfield;
   const cell = worldSize / (size - 1);  // distance between grid points
   const half = worldSize / 2;           // centre the terrain on the origin
 
-  const H = (x, z) => heights[z * size + x] * heightScale;
+  // [GPU HEIGHTMAP] Heights stay 0..1 (was: * heightScale).
+  const H = (x, z) => heights[z * size + x];
 
   // [CHUNKS] Chunk can't be bigger than the whole terrain (e.g. 65x65 grid).
   const C = Math.min(chunkQuads, size - 1); // quads per chunk side
   const n = C + 1;                          // vertices per chunk side
   const chunksPerSide = (size - 1) / C;     // sizes are 2^k+1, so this divides evenly
-  const FLOATS_PER_VERTEX = 6;              // position (x, y, z) + normal (nx, ny, nz)
 
   const chunks = [];
 
-  // [CHUNKS] Loop over chunks, then over the vertices inside each chunk.
+  // [CHUNKS] Loop over chunks.
   for (let cz = 0; cz < chunksPerSide; cz++) {
     for (let cx = 0; cx < chunksPerSide; cx++) {
-      const vertexData = new Float32Array(n * n * FLOATS_PER_VERTEX);
-      let minY = Infinity, maxY = -Infinity;
-
+      // [GPU HEIGHTMAP] BEFORE: this loop wrote 6 floats per vertex (position
+      // + normal; the normal code now lives in the vertex shader). NOW it only
+      // looks for the lowest and highest point, for the bounding box.
+      let minH = Infinity, maxH = -Infinity;
       for (let lz = 0; lz < n; lz++) {
         for (let lx = 0; lx < n; lx++) {
-          // [CHUNKS] local (lx, lz) inside the chunk -> global (x, z) in the heightfield
-          const x = cx * C + lx;
-          const z = cz * C + lz;
-          const i = (lz * n + lx) * FLOATS_PER_VERTEX;
-
-          const y = H(x, z);
-          vertexData[i + 0] = x * cell - half;
-          vertexData[i + 1] = y;
-          vertexData[i + 2] = z * cell - half;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-
-          // Normal from central differences: look at the heights left/right and
-          // up/down of this vertex. The steeper the slope, the more the normal
-          // tilts away from straight up. (At the edges, clamp to the border.)
-          // [CHUNKS] We read the GLOBAL heightfield here, even across chunk
-          // borders, so normals match on both sides and there is no visible seam.
-          const hL = H(Math.max(x - 1, 0), z);
-          const hR = H(Math.min(x + 1, size - 1), z);
-          const hD = H(x, Math.max(z - 1, 0));
-          const hU = H(x, Math.min(z + 1, size - 1));
-          const nx = hL - hR;
-          const ny = 2 * cell;
-          const nz = hD - hU;
-          const len = Math.hypot(nx, ny, nz);
-          vertexData[i + 3] = nx / len;
-          vertexData[i + 4] = ny / len;
-          vertexData[i + 5] = nz / len;
+          const h = H(cx * C + lx, cz * C + lz);
+          if (h < minH) minH = h;
+          if (h > maxH) maxH = h;
         }
       }
+
+      // [GEOMIPMAPPING] Geometric error of each detail level for this chunk.
+      // [GPU HEIGHTMAP] In 0..1 height units now; lod.js scales it.
+      const errors = computeLevelErrors((lx, lz) => H(cx * C + lx, cz * C + lz), C);
 
       // [CHUNKS] Axis-aligned bounding box: the smallest box containing every
       // vertex of the chunk. Culling tests this box instead of the triangles
       // inside: 1 cheap test instead of thousands of triangles.
-      // [GEOMIPMAPPING] Geometric error of each detail level for this chunk.
-      const errors = computeLevelErrors((lx, lz) => H(cx * C + lx, cz * C + lz), C);
-
+      // [GPU HEIGHTMAP] The y values of min/max are filled in by the renderer
+      // each frame as minH/maxH * heightScale.
       chunks.push({
         cx, cz,
-        vertexData,
-        errors, // [GEOMIPMAPPING]
-        min: [cx * C * cell - half, minY, cz * C * cell - half],
-        max: [(cx + 1) * C * cell - half, maxY, (cz + 1) * C * cell - half],
+        errors,       // [GEOMIPMAPPING]
+        minH, maxH,   // [GPU HEIGHTMAP] 0..1
+        min: [cx * C * cell - half, 0, cz * C * cell - half],
+        max: [(cx + 1) * C * cell - half, 0, (cz + 1) * C * cell - half],
       });
     }
   }
@@ -124,16 +121,30 @@ export function buildChunkedTerrain(heightfield, worldSize, heightScale, chunkQu
   // but kept for comparison). NOW: all levels and stitching variants.
   const lod = buildLodIndexBuffers(C);
 
+  // [GPU HEIGHTMAP] The ONE grid every chunk shares: just the local (x, z)
+  // of each of the n*n vertices, in the same order the index buffers number
+  // them (z * n + x). 2 bytes per vertex; n <= 129, so Uint8 is enough.
+  const gridCoords = new Uint8Array(n * n * 2);
+  for (let lz = 0; lz < n; lz++) {
+    for (let lx = 0; lx < n; lx++) {
+      gridCoords[(lz * n + lx) * 2 + 0] = lx;
+      gridCoords[(lz * n + lx) * 2 + 1] = lz;
+    }
+  }
+
   return {
     chunks,
     chunkQuads: C,
     chunksPerSide,
+    cellSize: cell,                 // [GPU HEIGHTMAP] the shader needs these
+    halfWorld: half,                //   to turn grid coords into positions
+    gridCoords,                     // [GPU HEIGHTMAP]
     // [CHUNKS] Shared by all chunks:
     triangleIndices: lod.triangleIndices,
     lineIndices: lod.lineIndices,
     lod, // [GEOMIPMAPPING] levelCount + where each variant lives in those arrays
     trianglesPerChunk: C * C * 2,
-    vertexCount: chunks.length * n * n,
+    vertexCount: size * size,       // [GPU HEIGHTMAP] one height texel per vertex, no duplicates
     triangleCount: (size - 1) * (size - 1) * 2,
   };
 }

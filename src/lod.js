@@ -183,13 +183,15 @@ export function computeLevelErrors(heightAt, C) {
 //   stitch:          false = skip crack fixing (to SEE the cracks)
 //
 // Sets chunk.level and chunk.stitchMask on every chunk.
-export function selectLevels(chunks, perSide, cameraPos, pixelsPerRadian, maxPixelError, stitch) {
+//   heightScale:     [GPU HEIGHTMAP] chunk.errors are in 0..1 height units
+//                    now, so they're multiplied by this (metres) here.
+export function selectLevels(chunks, perSide, cameraPos, pixelsPerRadian, maxPixelError, stitch, heightScale) {
   // --- 1. Coarsest level whose error, projected to the screen, is small enough.
   for (const chunk of chunks) {
     const d = Math.max(distanceToBox(cameraPos, chunk.min, chunk.max), 1e-3);
     let level = 0;
     for (let L = chunk.errors.length - 1; L > 0; L--) {
-      const pixelError = chunk.errors[L] * pixelsPerRadian / d;
+      const pixelError = chunk.errors[L] * heightScale * pixelsPerRadian / d; // [GPU HEIGHTMAP] * heightScale
       if (pixelError <= maxPixelError) { level = L; break; }
     }
     chunk.level = level;
