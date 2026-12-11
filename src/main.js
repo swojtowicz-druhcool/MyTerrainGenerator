@@ -8,7 +8,16 @@ import { buildSlopeMap } from './normalmap.js'; // [NORMAL MAP]
 import { buildMaterialTextures } from './materials.js'; // [TEXTURE SPLATTING]
 import { erodeHeightfield } from './erosion.js'; // [EROSION]
 import { buildWater } from './water.js'; // [WATER]
+import { buildCloudNoise } from './clouds.js'; // [CLOUDS]
 
+// =============================================================================
+// [CLOUDS] What changed in this file
+// BEFORE: no clouds.
+// NOW: the 3D cloud noise is built once at startup (like the materials), and
+//   a Clouds section in the panel: all instant (uniforms), passed to
+//   renderer.render(). U toggles them. The stats show the cloud image size.
+// =============================================================================
+//
 // =============================================================================
 // [ATMOSPHERE] What changed in this file
 // BEFORE: nothing about the sky; the renderer used a fixed fog colour.
@@ -47,6 +56,10 @@ const camera = new FlyCamera(canvas);
 const materialsStart = performance.now();
 const materialBytes = renderer.uploadMaterials(buildMaterialTextures(256));
 const materialsMs = performance.now() - materialsStart;
+// [CLOUDS] The cloud noise, once.
+const cloudStart = performance.now();
+const cloudNoiseBytes = renderer.uploadCloudNoise(buildCloudNoise());
+const cloudNoiseMs = performance.now() - cloudStart;
 
 // ---- UI ----
 const $ = (id) => document.getElementById(id);
@@ -120,6 +133,11 @@ function readParams() {
   // [ATMOSPHERE]
   params.atmosphere = $('atmosphere').checked;
   params.visibility = parseFloat($('visibility').value);
+  // [CLOUDS]
+  params.clouds = $('clouds').checked;
+  for (const id of ['cloudCoverage', 'cloudBase', 'cloudThickness', 'cloudSize', 'cloudDensity', 'cloudWind', 'cloudResolution']) {
+    params[id] = parseFloat($(id).value);
+  }
   // [EROSION]
   params.erosion = $('erosion').checked;
   params.erosionDensity = parseFloat($('erosionDensity').value);
@@ -264,7 +282,8 @@ async function regenerate() {
       `mesh       ${(t2 - tMesh).toFixed(0)} ms\n` +
       `normal map ${slopeMapCached ? '0 ms (cached)' : slopeMapMs.toFixed(0) + ' ms'}\n` + // [NORMAL MAP]
       `upload     ${(t3 - t2).toFixed(0)} ms\n` +
-      `materials  ${materialsMs.toFixed(0)} ms (once, at startup)`; // [TEXTURE SPLATTING]
+      `materials  ${materialsMs.toFixed(0)} ms (once, at startup)\n` + // [TEXTURE SPLATTING]
+      `cloud noise ${cloudNoiseMs.toFixed(0)} ms, ${(cloudNoiseBytes / 1024).toFixed(0)} KB (once)`; // [CLOUDS]
     statusEl.textContent = '';
     lastGoodSize = params.size;
   } catch (e) {
@@ -292,7 +311,9 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'splat', 'texScale', 'triplanar', 'heightBlend', // [TEXTURE SPLATTING]
                            'shadows', 'sunElevation', 'sunAzimuth', 'shadowSoftness', // [SHADOWS]
                            'seaLevel', // [WATER] the sea is just a level in the shader
-                           'atmosphere', 'visibility']); // [ATMOSPHERE]
+                           'atmosphere', 'visibility', // [ATMOSPHERE]
+                           'clouds', 'cloudCoverage', 'cloudBase', 'cloudThickness', 'cloudSize', // [CLOUDS]
+                           'cloudDensity', 'cloudWind', 'cloudResolution']);
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {
@@ -327,7 +348,8 @@ window.addEventListener('keydown', (e) => {
                    KeyH: 'shadows',                                                  // [SHADOWS] H
                    KeyR: 'erosion',                                                  // [EROSION] R
                    KeyO: 'water',                                                    // [WATER] O
-                   KeyK: 'atmosphere' }[e.code];                                     // [ATMOSPHERE] K
+                   KeyK: 'atmosphere',                                               // [ATMOSPHERE] K
+                   KeyU: 'clouds' }[e.code];                                         // [CLOUDS] U
   if (toggle) {
     $(toggle).checked = !$(toggle).checked;
     if (toggle === 'erosion' || toggle === 'water') regenerate(); // [EROSION] [WATER] change the terrain itself
@@ -423,6 +445,15 @@ function frame(now) {
     // [ATMOSPHERE]
     atmosphere: params.atmosphere,
     visibility: params.visibility,
+    // [CLOUDS]
+    clouds: params.clouds,
+    cloudCoverage: params.cloudCoverage,
+    cloudBase: params.cloudBase,
+    cloudThickness: params.cloudThickness,
+    cloudSize: params.cloudSize,
+    cloudDensity: params.cloudDensity,
+    cloudWind: params.cloudWind,
+    cloudResolution: params.cloudResolution,
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
   selectMs = selectMs * 0.9 + r.selectMs * 0.1;
@@ -452,6 +483,7 @@ function frame(now) {
     // number stay still while you fly, and climb while you drag the sun.
     (params.shadows ? `shadow map ${r.shadowSize}², rebuilt ${shadowRebuilds}×\n` : '') +
     (params.atmosphere ? `sky texture 128×64, rebuilt ${skyRebuilds}×\n` : '') + // [ATMOSPHERE]
+    (r.cloudImage ? `clouds     ${r.cloudImage[0]}×${r.cloudImage[1]} image\n` : '') + // [CLOUDS]
     genStats;
   requestAnimationFrame(frame);
 }

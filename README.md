@@ -34,6 +34,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 4f | `src/materials.js` | Texture splatting: procedural, tileable material textures (sand, grass, rock, snow) |
 | 4g | `src/shadows.js` | Shadows: a GPU pass that walks the heightmap towards the sun, into a shadow texture |
 | 4h | `src/atmosphere.js` | Atmospheric scattering: the sky texture, sunlight colour, aerial perspective, the sky shader |
+| 4i | `src/clouds.js` | Volumetric clouds: 3D noise, the ray march, the scene framebuffer, compositing |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -78,6 +79,69 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 12 (done): clouds
+
+Every change is tagged **`[CLOUDS]`**. The new file `src/clouds.js` opens with
+an explanation.
+
+Clouds are volumes, not surfaces, so there's no mesh. Every pixel **ray-marches**
+through the cloud layer (a slab of air, e.g. 1500 to 2700 m up):
+
+* **Shape:** a tileable **3D noise texture** (48³, built once at startup):
+  *Perlin-Worley* noise for the billowy base shape, finer *Worley* noise to
+  erode the edges into wisps. **Coverage** is a threshold on it (the noise is
+  histogram-equalized, so 0.45 really means 45%). The threshold rises with
+  height, so clouds become domes with flat bottoms. A 4× larger lookup of the
+  same noise varies the coverage ("weather"), and the **wind** moves it all.
+* **Light:** at every step inside a cloud, a short second march **towards the
+  sun** applies Beer's law, `exp(−density × distance)`. Sunny sides are bright,
+  bottoms are grey. A phase function makes edges glow when you look towards the
+  sun (silver lining), and a cheap stand-in for **multiple scattering** keeps
+  the insides from going black. Sky light (ambient) comes from the atmosphere.
+* **Accumulate** front to back: light dimmed by the cloud in front of it.
+  Stop when almost nothing shows through anymore.
+
+New rendering plumbing, the main lesson of this step:
+
+* **Render to a framebuffer with a depth texture.** Terrain and clouds can be
+  in front of each other (a peak inside a cloud, flying above the clouds), so
+  the scene is first drawn into our own **multisampled framebuffer**. It's then
+  **resolved** (`blitFramebuffer`) into a colour texture and a **depth
+  texture**. The cloud shader turns depth back into a distance (inverse
+  view-projection matrix) and stops each ray there.
+* **Lower resolution:** the clouds are marched at ½ (or ¼) of the screen
+  resolution into their own image, then a **composite** pass draws
+  `scene × transmittance + cloud light` onto the canvas, with a small blur.
+  Ray starts are **jittered** per pixel, which turns step banding into fine
+  noise. Steps start small and grow 8% each, so rays from inside the layer
+  stay detailed nearby.
+* **Cloud shadows:** the terrain and water shaders look up the cloud density
+  where the sun ray crosses the middle of the layer. One texture lookup.
+* Far clouds fade out, and get aerial perspective like the terrain.
+
+| Where | What changed |
+|-------|--------------|
+| `src/clouds.js` | **New.** `buildCloudNoise` (Perlin, Worley, histogram equalization), `CLOUD_GLSL` (`cloudDensity`, `cloudShadow`), the ray-march and composite shaders, the `Clouds` class (framebuffers, resolve, march, composite) |
+| `src/renderer.js` | Scene drawn into the cloud framebuffer when clouds are on; `clouds.finish()` at the end; cloud shadows in the terrain and water shaders; `uploadCloudNoise` |
+| `src/main.js`, `index.html` | Cloud noise built at startup; Clouds section: toggle (U), coverage, base, thickness, size, density, wind, resolution; stats |
+
+Cost: about 0.3 s once for the noise. Per frame, up to 96 steps × (2 lookups
++ 5 towards the sun inside clouds) per cloud pixel, which is why the clouds are
+drawn smaller. Pixels where the terrain is in front of the layer skip the march.
+
+Things to try:
+
+* **16 km world**, Height 1400 m: peaks poke into the clouds. Fly up through
+  them (E) and look down at the cloud tops and their shadows.
+* Low sun (5°): orange-lit cloud bottoms. Look towards the sun for silver linings.
+* **Coverage** 0.1 (fair weather) to 0.9 (overcast); **Density** changes how
+  dark they get inside; **Cloud size** stretches the shapes.
+* **Cloud resolution** Full vs Quarter: barely visible, much faster.
+* Ideas to go further: **temporal reprojection** (march 1/16 of the pixels per
+  frame and reuse the rest: how games afford clouds), **curl noise** for
+  swirls, a round planet (the layer curves away at the horizon), **god rays**
+  (light shafts) through gaps.
 
 ## Step 11 (done): atmospheric scattering
 
@@ -603,11 +667,13 @@ Recommended order:
 11. ✅ **Atmospheric scattering**. A physically based sky (Rayleigh, Mie, ozone)
     in a small texture, sunlight coloured by the air, and aerial perspective
     instead of fog.
-12. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+12. ✅ **Clouds**. Volumetric, ray-marched through 3D noise, lit by marching
+    towards the sun; the scene goes through a framebuffer with a depth texture.
+13. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't
    available in WebGL/WebGPU.
 
-Other directions worth exploring: clouds, a day/night cycle, infinite/streaming
+Other directions worth exploring: a day/night cycle, infinite/streaming
 terrain (a natural fit with chunks).

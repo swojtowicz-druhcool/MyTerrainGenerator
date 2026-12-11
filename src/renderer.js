@@ -143,6 +143,20 @@
 //   "Atmosphere" off (K) = exactly the old look.
 // =============================================================================
 //
+// =============================================================================
+// [CLOUDS] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: everything was drawn straight onto the canvas.
+// NOW, with clouds on:
+//   1. the sky, terrain, water (and debug lines) are drawn into a
+//      FRAMEBUFFER of our own (clouds.beginScene), with a depth buffer we
+//      can read back as a texture,
+//   2. clouds.finish() ray-marches the clouds into a smaller image, stopping
+//      each ray at the terrain's depth, and composites: scene x T + clouds.
+//   The terrain and water shaders also get CLOUD_GLSL, for CLOUD SHADOWS:
+//   less sunlight where a cloud is between the point and the sun.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -158,6 +172,7 @@ import { computeRanges, selectNodes } from './cdlod.js'; // [CDLOD]
 import { TerrainShadows } from './shadows.js'; // [SHADOWS]
 import { buildWaterBounds } from './water.js'; // [WATER]
 import { Atmosphere, ATMOSPHERE_GLSL } from './atmosphere.js'; // [ATMOSPHERE]
+import { Clouds, CLOUD_GLSL, CLOUD_UNIFORMS } from './clouds.js'; // [CLOUDS]
 import { DETAIL_GLSL, DETAIL_WAVELENGTH, MAX_DETAIL_OCTAVES, EXTRA_NORMAL_OCTAVES, detailBound } from './detail.js'; // [DETAIL NOISE]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
@@ -381,6 +396,8 @@ uniform bool uShowErosion;      // debug view
 // [ATMOSPHERE] uAtmosphere, uSkyLut, uSunColor, skyColor(), skyAmbient(),
 // aerialPerspective(): see atmosphere.js.
 ${ATMOSPHERE_GLSL}
+// [CLOUDS] cloudShadow(): see clouds.js.
+${CLOUD_GLSL}
 
 ${DETAIL_GLSL}
 
@@ -587,6 +604,7 @@ void main() {
     vec2 uv = (texel * uShadowScale + 0.5) / vec2(textureSize(uShadowMap, 0));
     diffuse *= texture(uShadowMap, uv).r;
   }
+  diffuse *= cloudShadow(vWorldPos, uSunDir); // [CLOUDS] less sun under a cloud
   // [ATMOSPHERE] BEFORE: always the fixed colours of the "else" branch.
   // NOW: sunlight coloured by the air it crossed, ambient = the average sky.
   vec3 lit;
@@ -660,6 +678,7 @@ uniform highp sampler2D uWaterMap;   // [WATER FIX 2] the surface, for its slope
 uniform float uWaterScale;
 uniform float uSeaLevel;
 ${ATMOSPHERE_GLSL} // [ATMOSPHERE]
+${CLOUD_GLSL} // [CLOUDS]
 ${DETAIL_GLSL}
 
 out vec4 outColor;
@@ -763,6 +782,7 @@ void main() {
     vec2 uv = (texel * uShadowScale + 0.5) / vec2(textureSize(uShadowMap, 0));
     sun = texture(uShadowMap, uv).r;
   }
+  sun *= cloudShadow(vWorldPos, uSunDir); // [CLOUDS]
 
   // --- Reflection: Fresnel (Schlick's approximation, water: 2% head-on) ---
   vec3 toEye = normalize(uCameraPos - vWorldPos);
@@ -894,7 +914,8 @@ export class TerrainRenderer {
                         // [EROSION]
                         'uUseErosionMap', 'uErosionMap', 'uErosionScale', 'uShowErosion',
                         // [ATMOSPHERE]
-                        'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor']) {
+                        'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor',
+                        ...CLOUD_UNIFORMS]) { // [CLOUDS]
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
 
@@ -922,6 +943,7 @@ export class TerrainRenderer {
     // new terrain (so the shadow map knows it must be rebuilt).
     this.shadows = new TerrainShadows(gl);
     this.atmosphere = new Atmosphere(gl); // [ATMOSPHERE] sky texture + sky shader
+    this.clouds = new Clouds(gl, ATMOSPHERE_GLSL); // [CLOUDS] framebuffers + cloud shaders
     this.terrainVersion = 0;
 
     this.erosionMap = null; // [EROSION] flow + sediment texture (uploadErosionMap)
@@ -937,7 +959,8 @@ export class TerrainRenderer {
                         'uHeightmap', 'uWaterMap', 'uWaterScale', 'uSeaLevel',
                         'uCameraPos', 'uSunDir', 'uFogColor', 'uFogDensity', 'uTime',
                         'uShadows', 'uShadowMap', 'uShadowScale',
-                        'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor']) { // [ATMOSPHERE]
+                        'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', // [ATMOSPHERE]
+                        ...CLOUD_UNIFORMS]) { // [CLOUDS]
       this.waterUniforms[name] = gl.getUniformLocation(this.waterProgram, name);
     }
     this.waterMap = null;
@@ -1147,6 +1170,9 @@ export class TerrainRenderer {
     this.quadtree.waterMax = buildWaterBounds(water, this.quadtree, this.gridSize);
   }
 
+  // [CLOUDS] The 3D noise texture (clouds.js buildCloudNoise), once at startup.
+  uploadCloudNoise(noise) { return this.clouds.uploadNoise(noise); }
+
   uploadNormalMap(levels) {
     const gl = this.gl;
     if (this.normalMap) gl.deleteTexture(this.normalMap);
@@ -1252,7 +1278,9 @@ export class TerrainRenderer {
            splat, texScale, triplanar, heightBlend, // [TEXTURE SPLATTING]
            shadows, sunElevation, sunAzimuth, shadowSoftness, // [SHADOWS]
            water, seaLevel, time, // [WATER]
-           atmosphere, visibility }) { // [ATMOSPHERE]
+           atmosphere, visibility, // [ATMOSPHERE]
+           clouds, cloudCoverage, cloudBase, cloudThickness, cloudSize, cloudDensity, // [CLOUDS]
+           cloudWind, cloudResolution }) {
     const gl = this.gl;
     const fog = [0.62, 0.74, 0.86];
 
@@ -1402,19 +1430,38 @@ export class TerrainRenderer {
     // a new sky texture. Then the sky itself, behind everything: BEFORE, the
     // clear colour above was the sky.
     let skyRebuilt = false;
+    // Screen -> direction. The camera's translation is taken out first
+    // (multiply by a translation to the camera, in JS doubles), so the
+    // directions stay precise even 30 km from the world's centre.
+    // [CLOUDS] Computed here now: the cloud pass needs it too.
+    const toCamera = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, cameraPos[0], cameraPos[1], cameraPos[2], 1];
+    const inverseViewProjFromCamera = invert(multiply(viewProj, toCamera));
     if (atmosphere) {
       skyRebuilt = this.atmosphere.update({ sunDir, cameraHeight: cameraPos[1], visibilityKm: visibility });
-      // Screen -> direction. The camera's translation is taken out first
-      // (multiply by a translation to the camera, in JS doubles), so the
-      // directions stay precise even 30 km from the world's centre.
-      const toCamera = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, cameraPos[0], cameraPos[1], cameraPos[2], 1];
-      this.atmosphere.drawSky(invert(multiply(viewProj, toCamera)), [0, 0, 0], sunDir);
     }
+
+    // [CLOUDS] Draw the scene into our own framebuffer (see clouds.js). Done
+    // after the sky texture/shadow map updates: they use framebuffers too.
+    // The wind moves the clouds; the offset wraps around after 4 noise tiles
+    // (where every noise lookup repeats), so it stays a small number.
+    const windTravel = time * cloudWind, wrap = 4 * cloudSize;
+    const cloudSettings = {
+      enabled: clouds && !!this.clouds.noise, base: cloudBase, thickness: cloudThickness, scale: cloudSize,
+      coverage: cloudCoverage, sigma: cloudDensity,
+      offset: [(windTravel * 0.8) % wrap, 0, (windTravel * 0.6) % wrap],
+    };
+    if (cloudSettings.enabled) {
+      this.clouds.beginScene(cloudResolution);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    }
+
+    if (atmosphere) this.atmosphere.drawSky(inverseViewProjFromCamera, [0, 0, 0], sunDir);
 
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.uniforms.uViewProj, false, viewProj);
     if (atmosphere) this.atmosphere.setUniforms(this.uniforms, true); // [ATMOSPHERE]
     else gl.uniform1i(this.uniforms.uAtmosphere, 0);
+    if (this.clouds.noise) this.clouds.setUniforms(this.uniforms, cloudSettings); // [CLOUDS] shadows
     gl.uniform3fv(this.uniforms.uCameraPos, cameraPos);
     gl.uniform1f(this.uniforms.uHeightScale, heightScale);
     gl.uniform3fv(this.uniforms.uSunDir, sunDir); // [SHADOWS] was normalize([0.5, 0.6, 0.3])
@@ -1581,6 +1628,7 @@ export class TerrainRenderer {
       gl.uniform1f(u.uTime, time);
       if (atmosphere) this.atmosphere.setUniforms(u, true); // [ATMOSPHERE]
       else gl.uniform1i(u.uAtmosphere, 0);
+      if (this.clouds.noise) this.clouds.setUniforms(u, cloudSettings); // [CLOUDS] shadows
       gl.uniform1i(u.uHeightmap, 0);      // textures: same units as the terrain pass
       gl.uniform1i(u.uShadowMap, 3);
       gl.uniform1i(u.uShadows, shadows && this.shadows.texture ? 1 : 0);
@@ -1611,6 +1659,16 @@ export class TerrainRenderer {
       this.drawDebugLines(viewProj, showBoxes ? this.debugBoxes : [], showFrustum ? cullViewProj : null);
     }
 
+    // [CLOUDS] March the clouds and put scene + clouds on the canvas.
+    if (cloudSettings.enabled) {
+      this.clouds.finish({
+        inverseViewProj: inverseViewProjFromCamera, cameraPos, sunDir,
+        maxDistance: Math.max(40000, worldSize), settings: cloudSettings,
+        atmosphere: { enabled: atmosphere, object: this.atmosphere },
+        fogColor: fog, fogDensity: 1.0 / worldSize,
+      });
+    }
+
     if (query) {
       gl.endQuery(this.timerExt.TIME_ELAPSED_EXT);
       this.pendingQueries.push(query);
@@ -1627,6 +1685,7 @@ export class TerrainRenderer {
       shadowRebuilt,   // [SHADOWS] true in frames where the shadow map was rebuilt
       shadowSize: this.shadows.size,
       skyRebuilt,      // [ATMOSPHERE] true in frames where the sky texture was rebuilt
+      cloudImage: cloudSettings.enabled ? [this.clouds.cloudWidth, this.clouds.cloudHeight] : null, // [CLOUDS]
     };
   }
 

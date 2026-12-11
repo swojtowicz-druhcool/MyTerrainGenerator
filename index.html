@@ -172,6 +172,23 @@
     <label class="check"><input id="atmosphere" type="checkbox" checked> Atmospheric scattering <kbd>K</kbd></label>
     <label>Visibility (km, haze) <input id="visibility" type="range" min="1" max="200" step="1" value="40"><output></output></label>
 
+    <!-- [CLOUDS] ray-marched volumetric clouds -->
+    <h2>Clouds</h2>
+    <label class="check"><input id="clouds" type="checkbox" checked> Clouds <kbd>U</kbd></label>
+    <label>Coverage <input id="cloudCoverage" type="range" min="0" max="1" step="0.01" value="0.45"><output></output></label>
+    <label>Cloud base (m) <input id="cloudBase" type="range" min="200" max="6000" step="50" value="1500"><output></output></label>
+    <label>Thickness (m) <input id="cloudThickness" type="range" min="200" max="4000" step="50" value="1200"><output></output></label>
+    <label>Cloud size (m) <input id="cloudSize" type="range" min="1000" max="20000" step="250" value="5000"><output></output></label>
+    <label>Density <input id="cloudDensity" type="range" min="0.002" max="0.1" step="0.002" value="0.03"><output></output></label>
+    <label>Wind (m/s) <input id="cloudWind" type="range" min="0" max="60" step="1" value="10"><output></output></label>
+    <label>Cloud resolution
+      <select id="cloudResolution">
+        <option value="1">Full</option>
+        <option value="0.5" selected>Half</option>
+        <option value="0.25">Quarter (fast)</option>
+      </select>
+    </label>
+
     <div id="status"></div>
     <div id="stats"></div>
     <div id="help">
@@ -186,7 +203,8 @@
       Shadows: drag Sun elevation down to 3° for long evening shadows.<br>
       Erosion: toggle R with a low sun; Tint: Erosion shows where water ran.<br>
       Water: drag Sea level; fly low over a lake towards the sun for glints.<br>
-      Atmosphere: 32 km world, Sun elevation 3°, toggle K; drop Visibility for haze.
+      Atmosphere: 32 km world, Sun elevation 3°, toggle K; drop Visibility for haze.<br>
+      Clouds: Height 1500 m and Cloud base 1000 m, fly up through them (E); toggle U.
     </div>
   </div>
 
