@@ -30,7 +30,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
 
 The heightfield (what the terrain *is*) is deliberately separate from the mesh
-and renderer (how it's *drawn*). Every optimization below only replaces steps 3–4.
+and renderer (how it's *drawn*). Every optimization below only replaces steps 3–5.
 
 ### Why WebGL2?
 
