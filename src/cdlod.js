@@ -57,6 +57,21 @@
 // this for many random cameras: no level jumps, edges always match.
 // =============================================================================
 
+// =============================================================================
+// [DETAIL NOISE] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: level 0 = the leaves, 1 texel between vertices: the heightmap's
+//   own resolution, so there was no point going finer.
+// NOW: with detail noise there IS something finer to show, so selectNodes()
+//   can go `detailLevels` levels further down: 1/2, 1/4, 1/8... texel between
+//   vertices. These levels aren't stored: a detail node just borrows the
+//   height bounds of the leaf it sits in, grown by the noise's worst case
+//   (detailMargin). Level numbers shift: level 0 is now the finest DETAIL
+//   level, and the old leaves are level `detailLevels`.
+//   Ranges, morphing and the no-cracks guarantee work exactly as before:
+//   a detail level is just another level.
+// =============================================================================
+
 import { boxInFrustum } from './frustum.js';
 
 // ---- 1. Quadtree bounds --------------------------------------------------------
@@ -197,20 +212,31 @@ export function computeRanges(levelCount, leafWorldSize, lodDistance) {
 //
 // lodCamera = [x, heightAboveGround, z]: see "HOW DISTANCE IS MEASURED" above.
 export function selectNodes(tree, patch, { lodCamera, ranges, planes, culling,
-                                           cellSize, halfWorld, heightScale }) {
-  const { N, levelCount, leavesPerSide, minH, maxH } = tree;
+                                           cellSize, halfWorld, heightScale,
+                                           detailLevels = 0, detailMargin = 0 }) { // [DETAIL NOISE]
+  const { N, leavesPerSide, minH, maxH } = tree;
+  const D = detailLevels;                       // [DETAIL NOISE]
+  const levelCount = tree.levelCount + D;       // [DETAIL NOISE] was tree.levelCount
   const selected = [];
+
+  // Texels across a node of level L. [DETAIL NOISE] BEFORE: N << L.
+  // NOW: N * 2^(L - D), a fraction of a leaf for the detail levels.
+  const nodeTexels = (L) => N * 2 ** (L - D);
 
   // World-space box of node (L, nx, nz).
   const box = (L, nx, nz) => {
-    const sizeTexels = N << L;
-    const per = leavesPerSide >> L;
-    const i = nz * per + nx;
+    const sizeTexels = nodeTexels(L);
+    // [DETAIL NOISE] Stored bounds: level L - D of the tree. A detail node
+    // (L < D) uses the leaf it's inside: shift its index down to the leaf's.
+    const T = Math.max(L - D, 0), shift = Math.max(D - L, 0);
+    const per = leavesPerSide >> T;
+    const i = (nz >> shift) * per + (nx >> shift);
     const x0 = nx * sizeTexels * cellSize - halfWorld, z0 = nz * sizeTexels * cellSize - halfWorld;
     const span = sizeTexels * cellSize;
     return {
-      min: [x0, minH[L][i] * heightScale, z0],
-      max: [x0 + span, maxH[L][i] * heightScale, z0 + span],
+      // [DETAIL NOISE] grown by the most the noise can add or remove
+      min: [x0, minH[T][i] * heightScale - detailMargin, z0],
+      max: [x0 + span, maxH[T][i] * heightScale + detailMargin, z0 + span],
     };
   };
 
@@ -219,7 +245,7 @@ export function selectNodes(tree, patch, { lodCamera, ranges, planes, culling,
     if (!withinRange(lodCamera, ranges[L], b)) return false;          // parent's job
     if (culling && !boxInFrustum(planes, b.min, b.max)) return true; // culled
 
-    const sizeTexels = N << L;
+    const sizeTexels = nodeTexels(L); // [DETAIL NOISE] was N << L
     const node = { level: L, x: nx * sizeTexels, z: nz * sizeTexels, size: sizeTexels, box: b };
 
     if (L === 0 || !withinRange(lodCamera, ranges[L - 1], b)) {

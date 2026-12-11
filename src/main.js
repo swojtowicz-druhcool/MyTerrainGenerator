@@ -75,6 +75,10 @@ function readParams() {
   params.lodDistance = parseFloat($('lodDistance').value);
   params.morph = $('morph').checked;
   params.normalMap = $('normalMap').checked; // [NORMAL MAP]
+  // [DETAIL NOISE]
+  params.detail = $('detail').checked;
+  params.detailLevels = parseInt($('detailLevels').value, 10);
+  params.detailStrength = parseFloat($('detailStrength').value);
   // Grey out the controls that don't apply to the current LOD mode.
   for (const el of document.querySelectorAll('[data-mode]')) {
     el.classList.toggle('inactive', el.dataset.mode !== params.lodMode);
@@ -116,7 +120,9 @@ async function regenerate() {
     renderer.uploadTerrain(terrain, cachedHeightfield); // [GPU HEIGHTMAP] + the heights, as a texture
 
     // [NORMAL MAP] Slopes + mipmaps on the CPU, then upload as a texture.
+    let slopeMapCached = true;
     if (slopeMapKey !== cachedKey) {
+      slopeMapCached = false;
       const s0 = performance.now();
       const levels = buildSlopeMap(cachedHeightfield);
       slopeMapMs = performance.now() - s0;
@@ -142,7 +148,7 @@ async function regenerate() {
       `grid step  ${(params.worldSize / (params.size - 1)).toFixed(1)} m\n` + // [WORLD SIZE]
       `noise      ${(t1 - t0).toFixed(0)} ms${t1 - t0 < 1 ? ' (cached)' : ''}\n` +
       `mesh       ${(t2 - t1).toFixed(0)} ms\n` +
-      `normal map ${slopeMapMs.toFixed(0)} ms${t1 - t0 < 1 ? ' (cached)' : ''}\n` + // [NORMAL MAP]
+      `normal map ${slopeMapCached ? '0 ms (cached)' : slopeMapMs.toFixed(0) + ' ms'}\n` + // [NORMAL MAP]
       `upload     ${(t3 - t2).toFixed(0)} ms`;
     statusEl.textContent = '';
     lastGoodSize = params.size;
@@ -164,7 +170,8 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'lod', 'maxPixelError', 'stitch', // [GEOMIPMAPPING]
                            'heightScale',                     // [GPU HEIGHTMAP] instant now
                            'lodMode', 'lodDistance', 'morph', // [CDLOD]
-                           'normalMap']);                     // [NORMAL MAP]
+                           'normalMap',                       // [NORMAL MAP]
+                           'detail', 'detailLevels', 'detailStrength']); // [DETAIL NOISE]
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {
@@ -190,7 +197,8 @@ window.addEventListener('keydown', (e) => {
   if (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') return;
   const toggle = { KeyF: 'freeze', KeyB: 'showBoxes', KeyL: 'lod', KeyC: 'stitch', // [GEOMIPMAPPING] L, C
                    KeyM: 'morph',                                                    // [CDLOD] M
-                   KeyN: 'normalMap' }[e.code];                                      // [NORMAL MAP] N
+                   KeyN: 'normalMap',                                                // [NORMAL MAP] N
+                   KeyG: 'detail' }[e.code];                                         // [DETAIL NOISE] G
   if (toggle) { $(toggle).checked = !$(toggle).checked; readParams(); }
 });
 
@@ -259,6 +267,10 @@ function frame(now) {
     lodCameraHeight: heightAboveGround(frozenCameraPos || camera.position),
     morph: params.morph,
     normalMap: params.normalMap, // [NORMAL MAP]
+    // [DETAIL NOISE]
+    detail: params.detail,
+    detailLevels: params.detailLevels,
+    detailStrength: params.detailStrength,
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
   selectMs = selectMs * 0.9 + r.selectMs * 0.1;
@@ -291,4 +303,4 @@ requestAnimationFrame(frame);
 
 // Handy for experiments in the browser console, e.g.
 //   terrain.camera.position = [0, 150, 0]
-window.terrain = { camera, renderer, params };
+window.terrain = { camera, renderer, params, heightAboveGround };

@@ -28,6 +28,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 4b | `src/lod.js` | GeoMipMapping: index buffers per detail level, crack stitching, per-frame level choice |
 | 4c | `src/cdlod.js` | CDLOD: quadtree bounds, the patch mesh, distance ranges, node selection |
 | 4d | `src/normalmap.js` | Normal map: the slope at every texel, plus its mipmaps |
+| 4e | `src/detail.js` | Detail noise: GLSL gradient noise with derivatives, shared by both shaders |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -72,6 +73,46 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 6 (done): detail noise
+
+Every change is tagged **`[DETAIL NOISE]`**. The new file `src/detail.js` opens
+with an explanation.
+
+The problem: the heightmap knows nothing between its texels. Up close, every
+hill is made of smooth squares one grid step wide, and the normal map has the
+same resolution, so it can't help.
+
+The fix: **make the missing detail up with noise, on the GPU.** Noise is a
+function (same input, same output), so it needs no memory:
+
+    height = heightmap (interpolated between texels) + detail noise
+
+| Where | What changed |
+|-------|--------------|
+| `src/detail.js` | **New.** GLSL gradient noise that also returns its exact *derivative* (slope), octaves 4, 2, 1, ½… texels wide. Pasted into both shaders |
+| `src/cdlod.js` | `selectNodes` can go **below the heightmap's resolution**: "detail levels" with ½, ¼, ⅛… texel between vertices. They borrow the bounds of the leaf they're in, grown by the noise's worst case |
+| `src/renderer.js` | **Vertex shader:** float texel positions, bilinear height between texels, plus noise. Each octave fades out where the level that can show it morphs away. **Fragment shader:** adds the noise's slope to the normal, with 3 more octaves than the geometry has, fading out when smaller than a pixel |
+| `src/main.js`, `index.html` | Detail noise section: toggle (G), detail levels, strength |
+
+Why it doesn't crack or pop: a vertex's height depends only on its position
+(and the camera), so two nodes sharing a vertex agree on it, and detail levels
+morph like any other level. The crack test now also runs with 0, 2 and 4
+detail levels: 3.3 million edge checks, all OK.
+
+Amplitude is in grid steps: each octave is half as wide and half as tall as the
+one before, the same steepness at every scale, which reads as rough rock.
+Detail is CDLOD-only; GeoMipMapping draws as before.
+
+Things to try:
+
+* **16 km world**, 1025², fly low (Q) and toggle **G**: smooth squares vs. bumpy
+  ground. **Solid + wireframe** shows the much finer mesh near the camera.
+* **Tint: LOD level**: the new finest levels appear only right around you.
+* Raise **Strength** to 2 for rough badlands; set **Detail levels** to 0 to
+  get only lighting detail (geometry stays at heightmap resolution).
+* Ideas to go further: more detail on steep slopes and less on flat ground
+  (mask by slope), or different noise for rock and grass.
 
 ## Step 5 (done): normal map
 
@@ -243,7 +284,9 @@ Recommended order:
    nothing pops. It's roughly the modern standard for heightfields, and it combines 1–3.
 5. ✅ **Normal map**. Per-pixel lighting from a texture, so distant terrain
    stays detailed even on coarse LOD geometry.
-6. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+6. ✅ **Detail noise**. Procedural noise below the heightmap's resolution:
+   extra CDLOD levels for geometry, and per-pixel slopes for lighting.
+7. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't

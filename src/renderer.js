@@ -60,6 +60,21 @@
 //   "Normal map" in the panel switches back to vertex normals to compare.
 // =============================================================================
 //
+// =============================================================================
+// [DETAIL NOISE] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: vertices sat exactly on heightmap texels (uChunkOrigin, uNodeStep
+//   were integers) and the height was one texelFetch.
+// NOW:
+//   - Origin and step are FLOATS: detail levels put vertices 1/2, 1/4...
+//     texel apart, so the height is interpolated between the 4 nearest
+//     texels (bilinear), and detail noise (detail.js) is added on top.
+//   - The fragment shader adds the noise's slope to the normal, with more
+//     octaves than the geometry has, faded out when smaller than a pixel.
+//   - render() gives the quadtree its extra levels (CDLOD only; GeoMipMapping
+//     draws without detail).
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -72,6 +87,7 @@ import { extractFrustumPlanes, boxInFrustum } from './frustum.js'; // [FRUSTUM C
 import { invert, transformPoint } from './math.js';
 import { selectLevels } from './lod.js'; // [GEOMIPMAPPING]
 import { computeRanges, selectNodes } from './cdlod.js'; // [CDLOD]
+import { DETAIL_GLSL, DETAIL_WAVELENGTH, MAX_DETAIL_OCTAVES, EXTRA_NORMAL_OCTAVES, detailBound } from './detail.js'; // [DETAIL NOISE]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
 //
@@ -95,8 +111,10 @@ layout(location = 0) in vec2 aGridPos;   // (x, z) inside the chunk/patch, 0..N
 
 uniform mat4 uViewProj;           // world space -> clip space
 uniform highp sampler2D uHeightmap; // R32F: one height (0..1) per texel
-uniform ivec2 uChunkOrigin;       // first texel of this chunk / [CDLOD] node
-uniform int uNodeStep;            // [CDLOD] texels between vertices (2^level)
+// [DETAIL NOISE] BEFORE: ivec2 / int. NOW: floats, since detail levels put
+// vertices between texels (e.g. step 0.25 = 4 vertices per texel).
+uniform vec2 uChunkOrigin;        // first texel of this chunk / [CDLOD] node
+uniform float uNodeStep;          // [CDLOD] texels between vertices (2^level)
 uniform vec2 uMorphRange;         // [CDLOD] (start, end) distance of the morph
 uniform vec3 uLodCameraPos;       // [CDLOD] (x, height above ground, z) of the LOD camera
 uniform int uGridSize;            // heightmap width/height in texels
@@ -104,6 +122,12 @@ uniform float uCellSize;          // metres between texels
 uniform float uHalfWorld;         // half the world size, to centre it
 uniform float uHeightScale;       // metres for height 1.0
 uniform bool uUseNormalMap;       // [NORMAL MAP] on: the fragment shader does normals
+// [DETAIL NOISE]
+uniform float uDetailAmplitude;   // metres, octave 0 (0 = no detail)
+uniform int uDetailOctaves;       // how many octaves the geometry gets
+uniform vec2 uDetailFade[${MAX_DETAIL_OCTAVES}];   // per octave: (start, end) LOD distance of its fade-out
+
+${DETAIL_GLSL}
 
 out vec3 vWorldPos;
 out vec3 vNormal;
@@ -115,21 +139,54 @@ float heightAt(ivec2 g) {
   return texelFetch(uHeightmap, g, 0).r * uHeightScale;
 }
 
-// Position of texel g: grid coordinates -> metres, height from the texture.
-vec3 positionAt(ivec2 g) {
-  return vec3(float(g.x) * uCellSize - uHalfWorld,
-              heightAt(g),
-              float(g.y) * uCellSize - uHalfWorld);
+// [DETAIL NOISE] Height at ANY texel position t, not just whole texels:
+// blend the 4 surrounding texels (bilinear). On a whole texel this is just
+// that texel, so everything at heightmap resolution is unchanged.
+float heightBetween(vec2 t) {
+  ivec2 i = ivec2(floor(t));
+  vec2 f = t - floor(t);
+  if (f == vec2(0.0)) return heightAt(i);        // on a texel: 1 fetch
+  float a = heightAt(i),               b = heightAt(i + ivec2(1, 0));
+  float c = heightAt(i + ivec2(0, 1)), d = heightAt(i + ivec2(1, 1));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+// [DETAIL NOISE] The noise height in metres at texel position t. Octave i
+// fades out over (uDetailFade[i].x .. .y) of LOD distance d: where vertices
+// get too far apart to show it. (The fade depends only on t and the camera,
+// so two nodes sharing a vertex still agree on its height: no cracks.)
+float detailHeight(vec2 t, float d) {
+  float h = 0.0;
+  for (int i = 0; i < uDetailOctaves; i++) {
+    vec2 fade = uDetailFade[i];
+    float w = 1.0 - clamp((d - fade.x) / max(fade.y - fade.x, 1e-3), 0.0, 1.0);
+    if (w > 0.0) h += w * detailOctave(t, i).x;
+  }
+  return h * uDetailAmplitude;
+}
+
+// Position of texel position t: grid coordinates -> metres, height from the
+// texture. [DETAIL NOISE] BEFORE: ivec2 g, height = heightAt(g).
+// NOW: any position, height = heightmap between texels + detail noise.
+vec3 positionAt(vec2 t) {
+  vec3 p = vec3(t.x * uCellSize - uHalfWorld, 0.0, t.y * uCellSize - uHalfWorld);
+  // [CDLOD] Horizontal distance + the camera's height above the ground (which
+  // is uLodCameraPos.y): the same measure node selection uses (see cdlod.js).
+  float d = distance(vec3(p.x, 0.0, p.z), uLodCameraPos);
+  p.y = heightBetween(t) + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
+  return p;
 }
 
 // Normal from central differences: the heights left/right and up/down of
 // this texel (was in mesh.js). Neighbours in OTHER chunks are just other
 // texels, so normals match across chunk borders automatically.
-vec3 normalAt(ivec2 g) {
-  float hL = heightAt(g - ivec2(1, 0));
-  float hR = heightAt(g + ivec2(1, 0));
-  float hD = heightAt(g - ivec2(0, 1));
-  float hU = heightAt(g + ivec2(0, 1));
+// [DETAIL NOISE] Takes any position now; the detail's slope is added in the
+// fragment shader (for both normal sources).
+vec3 normalAt(vec2 t) {
+  float hL = heightBetween(t - vec2(1.0, 0.0));
+  float hR = heightBetween(t + vec2(1.0, 0.0));
+  float hD = heightBetween(t - vec2(0.0, 1.0));
+  float hU = heightBetween(t + vec2(0.0, 1.0));
   return normalize(vec3(hL - hR, 2.0 * uCellSize, hD - hU));
 }
 
@@ -137,8 +194,9 @@ void main() {
   // Which texel of the whole heightmap is this vertex?
   // [CDLOD] BEFORE: uChunkOrigin + ivec2(aGridPos)  (always 1 texel apart)
   //         NOW:    the patch is stretched by uNodeStep.
+  // [DETAIL NOISE] g is a float texel position now (was ivec2).
   ivec2 grid = ivec2(aGridPos);
-  ivec2 g = uChunkOrigin + grid * uNodeStep;
+  vec2 g = uChunkOrigin + aGridPos * uNodeStep;
   vec3 pos = positionAt(g);
   // [NORMAL MAP] Vertex normals cost 4 texture reads (8 while morphing). With
   // the normal map on, the fragment shader doesn't use them: skip.
@@ -161,14 +219,13 @@ void main() {
   // ===========================================================================
   float k = 0.0;
   if (uMorphRange.y > uMorphRange.x) {
-    // Horizontal distance + the camera's height above the ground (which is
-    // uLodCameraPos.y): the same measure node selection uses (see cdlod.js).
+    // Same distance measure as in positionAt() above.
     float d = distance(vec3(pos.x, 0.0, pos.z), uLodCameraPos);
     k = clamp((d - uMorphRange.x) / (uMorphRange.y - uMorphRange.x), 0.0, 1.0);
   }
   if (k > 0.0) {
     ivec2 odd = grid & 1;                       // 1 where the coordinate is odd
-    ivec2 target = g - odd * uNodeStep;         // even neighbour (same g if even)
+    vec2 target = g - vec2(odd) * uNodeStep;    // even neighbour (same g if even)
     pos = mix(pos, positionAt(target), k);
     if (!uUseNormalMap) normal = normalize(mix(normal, normalAt(target), k)); // [NORMAL MAP]
   }
@@ -200,6 +257,11 @@ uniform bool uUseNormalMap;
 uniform sampler2D uNormalMap; // RG16F: slope (x, z) per texel, with mipmaps
 uniform float uCellSize;      // metres between texels  (same uniforms as the
 uniform float uHalfWorld;     // half the world size     vertex shader uses)
+// [DETAIL NOISE]
+uniform float uDetailAmplitude;     // metres, octave 0 (0 = no detail)
+uniform int uDetailNormalOctaves;   // octaves for lighting (more than the geometry)
+
+${DETAIL_GLSL}
 
 out vec4 outColor;
 
@@ -227,6 +289,30 @@ void main() {
     vec2 uv = (texel + 0.5) / vec2(textureSize(uNormalMap, 0));
     vec2 slope = texture(uNormalMap, uv).rg;
     n = normalize(vec3(-slope.x * uHeightScale, uCellSize, -slope.y * uHeightScale));
+  }
+
+  // ===========================================================================
+  // [DETAIL NOISE] Add the noise's slope to this pixel's normal.
+  //   1. normal -> slope: a surface with normal n rises by -n.x/n.y metres
+  //      per metre in x (and -n.z/n.y in z)
+  //   2. add each octave's derivative (texels -> metres: / cellSize)
+  //   3. slope -> normal again
+  // Octaves smaller than ~2 pixels would just flicker, so they fade out:
+  // "footprint" = how many texels one pixel covers here.
+  // ===========================================================================
+  if (uDetailAmplitude > 0.0) {
+    vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
+    float footprint = max(length(dFdx(texel)), length(dFdy(texel)));
+    vec2 slopeXZ = -n.xz / n.y;
+    vec2 detail = vec2(0.0);
+    for (int i = 0; i < uDetailNormalOctaves; i++) {
+      float wavelength = ${DETAIL_WAVELENGTH.toFixed(1)} * exp2(-float(i)); // texels
+      float w = 1.0 - smoothstep(0.25 * wavelength, 0.5 * wavelength, footprint);
+      if (w <= 0.0) break;            // this and all smaller octaves: invisible
+      detail += w * detailOctave(texel, i).yz;
+    }
+    slopeXZ += detail * uDetailAmplitude / uCellSize;
+    n = normalize(vec3(-slopeXZ.x, 1.0, -slopeXZ.y));
   }
 
   // --- Colour by height and slope ---
@@ -318,7 +404,9 @@ export class TerrainRenderer {
                         // [CDLOD]
                         'uNodeStep', 'uMorphRange', 'uLodCameraPos', 'uTintNext',
                         // [NORMAL MAP]
-                        'uUseNormalMap', 'uNormalMap']) {
+                        'uUseNormalMap', 'uNormalMap',
+                        // [DETAIL NOISE]
+                        'uDetailAmplitude', 'uDetailOctaves', 'uDetailFade', 'uDetailNormalOctaves']) {
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
 
@@ -550,11 +638,16 @@ export class TerrainRenderer {
   //   lodDistance:     range[0] in leaf-node sizes (bigger = more detail)
   //   morph:           false = no geomorphing (to see popping and cracks)
   //   lodCameraHeight: height of the LOD camera above the ground under it
+  // [DETAIL NOISE] options (CDLOD only):
+  //   detail:          false = no detail, like before
+  //   detailLevels:    extra quadtree levels below the heightmap's resolution
+  //   detailStrength:  octave-0 height, in grid steps
   render({ viewProj, cullViewProj, cameraPos, heightScale, worldSize, drawMode,
            culling, tintMode, showBoxes, showFrustum,
            lod, lodCameraPos, pixelsPerRadian, maxPixelError, stitch,
            lodMode, lodDistance, morph, lodCameraHeight,
-           normalMap }) { // [NORMAL MAP] false = per-vertex normals, like before
+           normalMap, // [NORMAL MAP] false = per-vertex normals, like before
+           detail, detailLevels, detailStrength }) { // [DETAIL NOISE]
     const gl = this.gl;
     const fog = [0.62, 0.74, 0.86];
 
@@ -591,17 +684,39 @@ export class TerrainRenderer {
     // [CDLOD] LOD distances: horizontal + height above ground (see cdlod.js).
     const lodCamera = [lodCameraPos[0], Math.max(lodCameraHeight, 0), lodCameraPos[2]];
 
+    // [DETAIL NOISE] Off in GeoMipMapping mode: its chunks can't go finer
+    // than the heightmap, and its error metric doesn't know about noise.
+    const useDetail = detail && lodMode === 'cdlod';
+    const D = useDetail ? detailLevels : 0;               // extra levels
+    const detailAmplitude = useDetail ? detailStrength * this.cellSize : 0; // metres
+    const detailOctaves = useDetail ? D + 1 : 0;          // geometry octaves
+    const detailFade = new Float32Array(MAX_DETAIL_OCTAVES * 2);
+
     if (lodMode === 'cdlod') {
       // =======================================================================
       // [CDLOD] Quadtree selection: culling and LOD in one walk of the tree.
       // =======================================================================
       const tree = this.quadtree;
-      const leafWorldSize = tree.N * this.cellSize;
-      const r = computeRanges(tree.levelCount, leafWorldSize, lodDistance);
+      // [DETAIL NOISE] BEFORE: tree.levelCount levels, the finest one with
+      // leaves of N texels. NOW: D more levels, each half the size.
+      const levelCount = tree.levelCount + D;
+      const leafWorldSize = tree.N * this.cellSize / 2 ** D;
+      const r = computeRanges(levelCount, leafWorldSize, lodDistance);
       const nodes = selectNodes(tree, this.patch, {
         lodCamera, ranges: r.ranges, planes, culling,
         cellSize: this.cellSize, halfWorld: this.halfWorld, heightScale,
+        detailLevels: D, detailMargin: detailBound(detailAmplitude, detailOctaves), // [DETAIL NOISE]
       });
+      // [DETAIL NOISE] Octave i (width 4 / 2^i texels) needs vertices at most
+      // 1/4 of its width apart, i.e. level D - i or finer. It fades out while
+      // that level morphs into the next (coarser) one.
+      for (let i = 0; i < detailOctaves; i++) {
+        const L = D - i;
+        const start = r.morphStart[L], end = r.morphEnd[L];
+        const never = !(end > start) || !isFinite(end); // root level: never fades
+        detailFade[i * 2] = never ? 1e30 : start;
+        detailFade[i * 2 + 1] = never ? 1e30 : end;
+      }
       for (const node of nodes) {
         items.push({
           origin: [node.x, node.z],
@@ -614,7 +729,7 @@ export class TerrainRenderer {
           tint: this.debugTint(node.x / node.size, node.z / node.size),
         });
       }
-      lodStats = { levelCount: tree.levelCount, totalNodes: nodes.length };
+      lodStats = { levelCount, totalNodes: nodes.length }; // [DETAIL NOISE] was tree.levelCount
       this.debugBoxes = items.map((it) => ({ ...it.box, color: LOD_COLORS[it.level % LOD_COLORS.length] }));
     } else {
       // =======================================================================
@@ -689,6 +804,13 @@ export class TerrainRenderer {
     gl.uniform1i(this.uniforms.uUseNormalMap, useNormalMap ? 1 : 0);
     gl.activeTexture(gl.TEXTURE0);
 
+    // [DETAIL NOISE]
+    gl.uniform1f(this.uniforms.uDetailAmplitude, detailAmplitude);
+    gl.uniform1i(this.uniforms.uDetailOctaves, detailOctaves);
+    gl.uniform2fv(this.uniforms.uDetailFade, detailFade);
+    gl.uniform1i(this.uniforms.uDetailNormalOctaves,
+                 useDetail ? Math.min(detailOctaves + EXTRA_NORMAL_OCTAVES, MAX_DETAIL_OCTAVES) : 0);
+
     // [GPU HEIGHTMAP] BEFORE: each chunk bound its own VAO inside the loop.
     // NOW: every chunk uses the same grid, so bind it once for all of them.
     // [CDLOD] CDLOD nodes use the same grid too (patch N = chunk size).
@@ -707,8 +829,9 @@ export class TerrainRenderer {
     // Per-item uniforms, shared by the triangle and wireframe passes.
     const setItemUniforms = (item) => {
       // [GPU HEIGHTMAP] which part of the heightmap; [CDLOD] how stretched
-      gl.uniform2i(this.uniforms.uChunkOrigin, item.origin[0], item.origin[1]);
-      gl.uniform1i(this.uniforms.uNodeStep, item.step);
+      // [DETAIL NOISE] floats now (was uniform2i / uniform1i)
+      gl.uniform2f(this.uniforms.uChunkOrigin, item.origin[0], item.origin[1]);
+      gl.uniform1f(this.uniforms.uNodeStep, item.step);
       gl.uniform2f(this.uniforms.uMorphRange, item.morphRange[0], item.morphRange[1]); // [CDLOD]
     };
 

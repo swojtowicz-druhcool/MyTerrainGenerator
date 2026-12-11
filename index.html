@@ -34,7 +34,7 @@
   <canvas id="gl"></canvas>
 
   <div id="panel">
-    <h1>Heightfield terrain: CDLOD + normal map</h1>
+    <h1>Heightfield terrain: CDLOD + detail</h1>
 
     <label>Grid size
       <select id="size">
@@ -124,6 +124,14 @@
     <h2>Lighting</h2>
     <label class="check"><input id="normalMap" type="checkbox" checked> Normal map <kbd>N</kbd></label>
 
+    <!-- [DETAIL NOISE] noise below the heightmap's resolution (CDLOD only) -->
+    <h2>Detail noise</h2>
+    <div data-mode="cdlod">
+      <label class="check"><input id="detail" type="checkbox" checked> Detail noise <kbd>G</kbd></label>
+      <label>Detail levels <input id="detailLevels" type="range" min="0" max="4" step="1" value="3"><output></output></label>
+      <label>Strength (× grid step) <input id="detailStrength" type="range" min="0" max="2" step="0.05" value="0.5"><output></output></label>
+    </div>
+
     <div id="status"></div>
     <div id="stats"></div>
     <div id="help">
@@ -132,7 +140,8 @@
       Try: show boxes, freeze, then fly out (S, E) to see what was culled.<br>
       LOD: tint by LOD level + wireframe, freeze, fly out to see the rings.<br>
       CDLOD: turn off morphing (M) and fly slowly to see popping return.<br>
-      Normal map: wireframe + fly high, toggle N: coarse triangles, full-detail lighting.
+      Normal map: wireframe + fly high, toggle N: coarse triangles, full-detail lighting.<br>
+      Detail: 16 km world, fly low (Q), toggle G; wireframe shows the extra levels.
     </div>
   </div>
 
