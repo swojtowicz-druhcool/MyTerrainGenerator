@@ -75,6 +75,19 @@
 //     draws without detail).
 // =============================================================================
 //
+// =============================================================================
+// [TEXTURE SPLATTING] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: each pixel's colour was a blend of 4 flat colours (sand, grass,
+//   rock, snow), picked by height and slope.
+// NOW: the same rules give 4 WEIGHTS, and each weight multiplies a tiling
+//   texture from a texture array (materials.js), sampled per pixel:
+//   - triplanar mapping on steep slopes (no stretched cliffs)
+//   - height blending (rock pokes through grass instead of dissolving)
+//   - noise wiggles the borders and breaks up visible repetition
+//   uploadMaterials() uploads the textures; "Tint: Materials" shows weights.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -260,10 +273,46 @@ uniform float uHalfWorld;     // half the world size     vertex shader uses)
 // [DETAIL NOISE]
 uniform float uDetailAmplitude;     // metres, octave 0 (0 = no detail)
 uniform int uDetailNormalOctaves;   // octaves for lighting (more than the geometry)
+// [TEXTURE SPLATTING]
+uniform bool uSplat;                        // false = flat colours, like before
+uniform highp sampler2DArray uMaterials;    // layers: 0 sand, 1 grass, 2 rock, 3 snow
+uniform float uTexScale;                    // metres per texture repeat
+uniform bool uTriplanar;
+uniform bool uHeightBlend;
+uniform bool uShowWeights;                  // debug: colour = weights
 
 ${DETAIL_GLSL}
 
 out vec4 outColor;
+
+// [TEXTURE SPLATTING] One material's RGBA (colour + height) at this pixel.
+//
+// Normal ("planar") mapping projects the texture straight down: u,v = x,z.
+// On a cliff, x,z barely change while you go up, so the texture is
+// stretched into streaks. TRIPLANAR mapping projects from all 3 axes (down,
+// from the side along x, along z) and blends by how much the surface faces
+// each axis (from the normal). Cliffs get the side projections: no streaks.
+// Costs 3 lookups instead of 1, so we skip projections with ~0 weight.
+//
+// Why textureGrad and not texture(): to pick a mip level, the GPU compares
+// texture coordinates of neighbouring pixels. Inside an "if" that differs
+// between neighbours, those neighbours may not have run the lookup, and the
+// mip level becomes garbage (seams). So the coordinate derivatives are
+// computed once, OUTSIDE any if, and passed in.
+struct Proj { vec2 uv; vec2 dx; vec2 dy; };
+
+vec4 sampleProj(Proj p, float layer) {
+  return textureGrad(uMaterials, vec3(p.uv, layer), p.dx, p.dy);
+}
+
+vec4 sampleMaterial(float layer, Proj top, Proj sideX, Proj sideZ, vec3 blend) {
+  if (!uTriplanar || blend.y > 0.99) return sampleProj(top, layer);
+  vec4 c = vec4(0.0);
+  if (blend.x > 0.01) c += blend.x * sampleProj(sideX, layer);
+  if (blend.y > 0.01) c += blend.y * sampleProj(top, layer);
+  if (blend.z > 0.01) c += blend.z * sampleProj(sideZ, layer);
+  return c;
+}
 
 void main() {
   if (uWireframe) {
@@ -319,15 +368,85 @@ void main() {
   float h = vWorldPos.y / max(uHeightScale, 0.0001);  // 0..1
   float slope = 1.0 - n.y;                            // 0 = flat, 1 = vertical
 
+  // ===========================================================================
+  // [TEXTURE SPLATTING] BEFORE, colour was one flat colour per material,
+  // blended by height and slope:
+  //
+  //   vec3 albedo = mix(sand, grass, smoothstep(0.02, 0.08, h));
+  //   albedo = mix(albedo, rock, smoothstep(0.35, 0.55, h));
+  //   albedo = mix(albedo, snow, smoothstep(0.70, 0.80, h));
+  //   albedo = mix(albedo, rock, smoothstep(0.25, 0.45, slope)); // steep = rock
+  //
+  // NOW the same rules produce WEIGHTS instead: w = (sand, grass, rock, snow),
+  // one number per material, adding up to 1. With flat colours this gives
+  // exactly the old result; with splatting each weight multiplies a texture.
+  // ===========================================================================
+  float hRule = h, slopeRule = slope;
+  if (uSplat) {
+    // Wiggle the borders with noise, so they don't follow perfect contour
+    // lines (snow line, beach line) across the whole map.
+    vec2 q = vWorldPos.xz / (uTexScale * 6.0);
+    hRule += 0.03 * gradientNoise(q).x + 0.015 * gradientNoise(q * 3.7).x;
+    slopeRule += 0.06 * gradientNoise(q * 1.3 + 50.0).x;
+  }
+  vec4 w = vec4(1.0, 0.0, 0.0, 0.0);                                  // sand
+  w = mix(w, vec4(0.0, 1.0, 0.0, 0.0), smoothstep(0.02, 0.08, hRule)); // grass
+  w = mix(w, vec4(0.0, 0.0, 1.0, 0.0), smoothstep(0.35, 0.55, hRule)); // rock
+  w = mix(w, vec4(0.0, 0.0, 0.0, 1.0), smoothstep(0.70, 0.80, hRule)); // snow
+  w = mix(w, vec4(0.0, 0.0, 1.0, 0.0), smoothstep(0.25, 0.45, slopeRule)); // steep = rock
+
   vec3 sand  = vec3(0.76, 0.70, 0.50);
   vec3 grass = vec3(0.25, 0.45, 0.18);
   vec3 rock  = vec3(0.42, 0.38, 0.34);
   vec3 snow  = vec3(0.95, 0.96, 0.98);
+  vec3 albedo = w.x * sand + w.y * grass + w.z * rock + w.w * snow;   // = the old mix chain
 
-  vec3 albedo = mix(sand, grass, smoothstep(0.02, 0.08, h));
-  albedo = mix(albedo, rock, smoothstep(0.35, 0.55, h));
-  albedo = mix(albedo, snow, smoothstep(0.70, 0.80, h));
-  albedo = mix(albedo, rock, smoothstep(0.25, 0.45, slope)); // steep = rock
+  if (uSplat) {
+    // [TEXTURE SPLATTING] The 3 projections (see sampleMaterial) and their
+    // derivatives, computed here where every pixel runs them.
+    vec3 p = vWorldPos / uTexScale;
+    Proj top   = Proj(p.xz, dFdx(p.xz), dFdy(p.xz));
+    Proj sideX = Proj(p.zy, dFdx(p.zy), dFdy(p.zy));
+    Proj sideZ = Proj(p.xy, dFdx(p.xy), dFdy(p.xy));
+    vec3 blend = pow(abs(n), vec3(4.0));      // ^4: sharper switch between axes
+    blend /= blend.x + blend.y + blend.z;
+
+    // Sample only the materials that are present (most pixels: 1 or 2).
+    vec4 m0 = vec4(0.0), m1 = vec4(0.0), m2 = vec4(0.0), m3 = vec4(0.0);
+    if (w.x > 0.004) m0 = sampleMaterial(0.0, top, sideX, sideZ, blend);
+    if (w.y > 0.004) m1 = sampleMaterial(1.0, top, sideX, sideZ, blend);
+    if (w.z > 0.004) m2 = sampleMaterial(2.0, top, sideX, sideZ, blend);
+    if (w.w > 0.004) m3 = sampleMaterial(3.0, top, sideX, sideZ, blend);
+
+    // HEIGHT BLENDING. Plain weights make a soft dissolve between materials.
+    // Real transitions follow the surface: rock tops stick out of the grass,
+    // sand fills the gaps between pebbles. So: add each material's height
+    // (alpha) to its weight, keep only the ones within "depth" of the top.
+    //   - a material wins where it's strong AND its surface is high
+    //   - small depth = sharp edges along the texture's shapes
+    if (uHeightBlend) {
+      vec4 heights = vec4(m0.a, m1.a, m2.a, m3.a);
+      vec4 s = w + heights * min(w * 4.0, 1.0) * 0.6;  // height only counts where present
+      float top4 = max(max(s.x, s.y), max(s.z, s.w));
+      const float depth = 0.2;
+      vec4 b = max(s - (top4 - depth), 0.0);
+      w = b / (b.x + b.y + b.z + b.w);
+    }
+
+    albedo = w.x * m0.rgb + w.y * m1.rgb + w.z * m2.rgb + w.w * m3.rgb;
+
+    // Anti-tiling: a texture repeated 1000 times shows a pattern from far
+    // away. Darken/lighten it with a noise much bigger than one repeat.
+    vec2 big = vWorldPos.xz / (uTexScale * 23.0);
+    albedo *= 0.85 + 0.21 * (gradientNoise(big).x + 0.5 * gradientNoise(big * 2.3).x + 1.0) * 0.67;
+  }
+
+  // [TEXTURE SPLATTING] Debug: show the weights as colours
+  // (sand yellow, grass green, rock red, snow white).
+  if (uShowWeights) {
+    albedo = w.x * vec3(0.9, 0.8, 0.1) + w.y * vec3(0.1, 0.7, 0.1)
+           + w.z * vec3(0.8, 0.15, 0.1) + w.w * vec3(1.0);
+  }
 
   // [CHUNKS] Debug tint so you can see where one chunk ends and the next starts.
   // [GEOMIPMAPPING] Stronger tint, and no fog with a debug tint, so the
@@ -342,7 +461,7 @@ void main() {
   // --- Distance fog ---
   float dist = length(vWorldPos - uCameraPos);
   float fog = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
-  if (uChunkTint != vec3(0.0)) fog = 0.0; // [GEOMIPMAPPING] debug views: no fog
+  if (uChunkTint != vec3(0.0) || uShowWeights) fog = 0.0; // [GEOMIPMAPPING] debug views: no fog
   outColor = vec4(mix(lit, uFogColor, fog), 1.0);
 }
 `;
@@ -406,7 +525,9 @@ export class TerrainRenderer {
                         // [NORMAL MAP]
                         'uUseNormalMap', 'uNormalMap',
                         // [DETAIL NOISE]
-                        'uDetailAmplitude', 'uDetailOctaves', 'uDetailFade', 'uDetailNormalOctaves']) {
+                        'uDetailAmplitude', 'uDetailOctaves', 'uDetailFade', 'uDetailNormalOctaves',
+                        // [TEXTURE SPLATTING]
+                        'uSplat', 'uMaterials', 'uTexScale', 'uTriplanar', 'uHeightBlend', 'uShowWeights']) {
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
 
@@ -427,6 +548,8 @@ export class TerrainRenderer {
     // terrain seen at a grazing angle, which is most terrain.
     this.normalMap = null;
     this.anisotropyExt = gl.getExtension('EXT_texture_filter_anisotropic');
+
+    this.materials = null; // [TEXTURE SPLATTING] the texture array (uploadMaterials)
 
     // [CDLOD] The patch's index buffers (triangles + wireframe lines).
     this.cdlodTriBuffer = gl.createBuffer();
@@ -560,6 +683,30 @@ export class TerrainRenderer {
   // can FILTER it, i.e. blend between texels and between mip levels.
   // We hand WebGL 32-bit floats and it converts them to 16-bit.
   // ===========================================================================
+  // ===========================================================================
+  // [TEXTURE SPLATTING] Upload the material textures (from materials.js) as a
+  // TEXTURE_2D_ARRAY: like a 2D texture, with a 3rd coordinate = layer.
+  // RGBA8 is a renderable format, so the GPU can build the mipmaps itself
+  // (generateMipmap), unlike the RG16F normal map.
+  // ===========================================================================
+  uploadMaterials({ size, layers, data }) {
+    const gl = this.gl;
+    this.materials = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.materials);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, size, size, layers, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT); // tiles: repeat forever
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    if (this.anisotropyExt) {
+      const max = gl.getParameter(this.anisotropyExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+      gl.texParameterf(gl.TEXTURE_2D_ARRAY, this.anisotropyExt.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, max));
+    }
+    return size * size * 4 * layers * 4 / 3; // bytes, with mipmaps
+  }
+
   uploadNormalMap(levels) {
     const gl = this.gl;
     if (this.normalMap) gl.deleteTexture(this.normalMap);
@@ -642,12 +789,18 @@ export class TerrainRenderer {
   //   detail:          false = no detail, like before
   //   detailLevels:    extra quadtree levels below the heightmap's resolution
   //   detailStrength:  octave-0 height, in grid steps
+  // [TEXTURE SPLATTING] options:
+  //   splat:           false = flat colours, like before
+  //   texScale:        metres per texture repeat
+  //   triplanar, heightBlend: the two techniques, to switch off and compare
+  //   (tintMode 'materials' shows the weights)
   render({ viewProj, cullViewProj, cameraPos, heightScale, worldSize, drawMode,
            culling, tintMode, showBoxes, showFrustum,
            lod, lodCameraPos, pixelsPerRadian, maxPixelError, stitch,
            lodMode, lodDistance, morph, lodCameraHeight,
            normalMap, // [NORMAL MAP] false = per-vertex normals, like before
-           detail, detailLevels, detailStrength }) { // [DETAIL NOISE]
+           detail, detailLevels, detailStrength, // [DETAIL NOISE]
+           splat, texScale, triplanar, heightBlend }) { // [TEXTURE SPLATTING]
     const gl = this.gl;
     const fog = [0.62, 0.74, 0.86];
 
@@ -810,6 +963,17 @@ export class TerrainRenderer {
     gl.uniform2fv(this.uniforms.uDetailFade, detailFade);
     gl.uniform1i(this.uniforms.uDetailNormalOctaves,
                  useDetail ? Math.min(detailOctaves + EXTRA_NORMAL_OCTAVES, MAX_DETAIL_OCTAVES) : 0);
+
+    // [TEXTURE SPLATTING] The material textures on unit 2.
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.materials);
+    gl.uniform1i(this.uniforms.uMaterials, 2);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1i(this.uniforms.uSplat, splat && this.materials ? 1 : 0);
+    gl.uniform1f(this.uniforms.uTexScale, texScale);
+    gl.uniform1i(this.uniforms.uTriplanar, triplanar ? 1 : 0);
+    gl.uniform1i(this.uniforms.uHeightBlend, heightBlend ? 1 : 0);
+    gl.uniform1i(this.uniforms.uShowWeights, tintMode === 'materials' ? 1 : 0);
 
     // [GPU HEIGHTMAP] BEFORE: each chunk bound its own VAO inside the loop.
     // NOW: every chunk uses the same grid, so bind it once for all of them.

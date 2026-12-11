@@ -34,7 +34,7 @@
   <canvas id="gl"></canvas>
 
   <div id="panel">
-    <h1>Heightfield terrain: CDLOD + detail</h1>
+    <h1>Heightfield terrain: CDLOD + textures</h1>
 
     <label>Grid size
       <select id="size">
@@ -95,6 +95,7 @@
         <option value="none">None</option>
         <option value="chunks">Chunks</option>
         <option value="lod">LOD level</option>
+        <option value="materials">Materials (splat weights)</option> <!-- [TEXTURE SPLATTING] -->
       </select><span></span>
     </label>
 
@@ -132,6 +133,13 @@
       <label>Strength (× grid step) <input id="detailStrength" type="range" min="0" max="2" step="0.05" value="0.5"><output></output></label>
     </div>
 
+    <!-- [TEXTURE SPLATTING] tiling material textures blended per pixel -->
+    <h2>Texture splatting</h2>
+    <label class="check"><input id="splat" type="checkbox" checked> Textures <kbd>T</kbd></label>
+    <label>Texture size (m) <input id="texScale" type="range" min="1" max="32" step="0.5" value="6"><output></output></label>
+    <label class="check"><input id="triplanar" type="checkbox" checked> Triplanar (cliffs)</label>
+    <label class="check"><input id="heightBlend" type="checkbox" checked> Height blending</label>
+
     <div id="status"></div>
     <div id="stats"></div>
     <div id="help">
@@ -141,7 +149,8 @@
       LOD: tint by LOD level + wireframe, freeze, fly out to see the rings.<br>
       CDLOD: turn off morphing (M) and fly slowly to see popping return.<br>
       Normal map: wireframe + fly high, toggle N: coarse triangles, full-detail lighting.<br>
-      Detail: 16 km world, fly low (Q), toggle G; wireframe shows the extra levels.
+      Detail: 16 km world, fly low (Q), toggle G; wireframe shows the extra levels.<br>
+      Splatting: fly close to a cliff, toggle Triplanar; Tint: Materials shows the weights.
     </div>
   </div>
 

@@ -5,6 +5,7 @@ import { buildChunkedTerrain } from './mesh.js'; // [CHUNKS] was buildTerrainMes
 import { TerrainRenderer } from './renderer.js';
 import { FlyCamera } from './camera.js';
 import { buildSlopeMap } from './normalmap.js'; // [NORMAL MAP]
+import { buildMaterialTextures } from './materials.js'; // [TEXTURE SPLATTING]
 
 
 // Above this grid size a rebuild takes seconds, so sliders only rebuild when
@@ -29,6 +30,12 @@ const camera = new FlyCamera(canvas);
     }
   }
 }
+
+// [TEXTURE SPLATTING] Make the material textures once: they don't depend on
+// the terrain, they just tile across it.
+const materialsStart = performance.now();
+const materialBytes = renderer.uploadMaterials(buildMaterialTextures(256));
+const materialsMs = performance.now() - materialsStart;
 
 // ---- UI ----
 const $ = (id) => document.getElementById(id);
@@ -79,6 +86,11 @@ function readParams() {
   params.detail = $('detail').checked;
   params.detailLevels = parseInt($('detailLevels').value, 10);
   params.detailStrength = parseFloat($('detailStrength').value);
+  // [TEXTURE SPLATTING]
+  params.splat = $('splat').checked;
+  params.texScale = parseFloat($('texScale').value);
+  params.triplanar = $('triplanar').checked;
+  params.heightBlend = $('heightBlend').checked;
   // Grey out the controls that don't apply to the current LOD mode.
   for (const el of document.querySelectorAll('[data-mode]')) {
     el.classList.toggle('inactive', el.dataset.mode !== params.lodMode);
@@ -140,7 +152,8 @@ async function regenerate() {
     // NOW: 4 bytes per height texel + one tiny shared grid.
     const gpuBytes = params.size * params.size * 4 + terrain.gridCoords.byteLength +
                      terrain.triangleIndices.byteLength + terrain.lineIndices.byteLength +
-                     slopeMapBytes; // [NORMAL MAP] 4 bytes per texel, +1/3 for mipmaps
+                     slopeMapBytes + // [NORMAL MAP] 4 bytes per texel, +1/3 for mipmaps
+                     materialBytes;  // [TEXTURE SPLATTING] 4 layers of 256² RGBA + mipmaps
     genStats =
       `vertices   ${terrain.vertexCount.toLocaleString()}\n` +
       `triangles  ${terrain.triangleCount.toLocaleString()}\n` +
@@ -149,7 +162,8 @@ async function regenerate() {
       `noise      ${(t1 - t0).toFixed(0)} ms${t1 - t0 < 1 ? ' (cached)' : ''}\n` +
       `mesh       ${(t2 - t1).toFixed(0)} ms\n` +
       `normal map ${slopeMapCached ? '0 ms (cached)' : slopeMapMs.toFixed(0) + ' ms'}\n` + // [NORMAL MAP]
-      `upload     ${(t3 - t2).toFixed(0)} ms`;
+      `upload     ${(t3 - t2).toFixed(0)} ms\n` +
+      `materials  ${materialsMs.toFixed(0)} ms (once, at startup)`; // [TEXTURE SPLATTING]
     statusEl.textContent = '';
     lastGoodSize = params.size;
   } catch (e) {
@@ -171,7 +185,8 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'heightScale',                     // [GPU HEIGHTMAP] instant now
                            'lodMode', 'lodDistance', 'morph', // [CDLOD]
                            'normalMap',                       // [NORMAL MAP]
-                           'detail', 'detailLevels', 'detailStrength']); // [DETAIL NOISE]
+                           'detail', 'detailLevels', 'detailStrength', // [DETAIL NOISE]
+                           'splat', 'texScale', 'triplanar', 'heightBlend']); // [TEXTURE SPLATTING]
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {
@@ -198,7 +213,8 @@ window.addEventListener('keydown', (e) => {
   const toggle = { KeyF: 'freeze', KeyB: 'showBoxes', KeyL: 'lod', KeyC: 'stitch', // [GEOMIPMAPPING] L, C
                    KeyM: 'morph',                                                    // [CDLOD] M
                    KeyN: 'normalMap',                                                // [NORMAL MAP] N
-                   KeyG: 'detail' }[e.code];                                         // [DETAIL NOISE] G
+                   KeyG: 'detail',                                                   // [DETAIL NOISE] G
+                   KeyT: 'splat' }[e.code];                                          // [TEXTURE SPLATTING] T
   if (toggle) { $(toggle).checked = !$(toggle).checked; readParams(); }
 });
 
@@ -271,6 +287,11 @@ function frame(now) {
     detail: params.detail,
     detailLevels: params.detailLevels,
     detailStrength: params.detailStrength,
+    // [TEXTURE SPLATTING]
+    splat: params.splat,
+    texScale: params.texScale,
+    triplanar: params.triplanar,
+    heightBlend: params.heightBlend,
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
   selectMs = selectMs * 0.9 + r.selectMs * 0.1;

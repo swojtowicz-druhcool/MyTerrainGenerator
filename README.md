@@ -29,6 +29,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 4c | `src/cdlod.js` | CDLOD: quadtree bounds, the patch mesh, distance ranges, node selection |
 | 4d | `src/normalmap.js` | Normal map: the slope at every texel, plus its mipmaps |
 | 4e | `src/detail.js` | Detail noise: GLSL gradient noise with derivatives, shared by both shaders |
+| 4f | `src/materials.js` | Texture splatting: procedural, tileable material textures (sand, grass, rock, snow) |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -73,6 +74,49 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 7 (done): texture splatting
+
+Every change is tagged **`[TEXTURE SPLATTING]`**. The new file
+`src/materials.js` opens with an explanation.
+
+The problem: each material was one flat colour. Up close, the ground was
+plastic-smooth green and grey.
+
+The fix: **several tiling textures ("materials"), blended per pixel by
+weights.** The old height/slope rules now produce 4 weights
+(sand, grass, rock, snow) instead of a colour, and each weight multiplies its
+texture. With flat colours the weights give exactly the old picture.
+
+| Where | What changed |
+|-------|--------------|
+| `src/materials.js` | **New.** Builds 4 tileable 256² RGBA textures from noise at startup (RGB = colour, A = surface height). Tileable because the noise lattice wraps around |
+| `src/renderer.js` | `uploadMaterials`: one `TEXTURE_2D_ARRAY` (4 layers, GPU-built mipmaps, repeat). **Fragment shader:** weights from the old rules + noise-wiggled borders; **triplanar** mapping; **height blending**; large-scale noise against visible repetition; a weights debug view |
+| `src/main.js`, `index.html` | Texture splatting section: toggle (T), texture size, triplanar, height blending; "Tint: Materials" |
+
+Techniques worth knowing:
+
+* **Texture array:** many same-sized textures behind one binding, picked by a
+  layer number. The standard way to hold terrain materials.
+* **Triplanar mapping:** projecting straight down stretches textures on
+  cliffs. Projecting from all 3 axes and blending by the normal fixes that, at
+  3 lookups instead of 1.
+* **Height blending:** materials meet along their own shapes (rock tops
+  poke through grass) instead of a soft dissolve.
+* **`textureGrad` inside `if`:** the GPU picks mip levels by comparing
+  neighbouring pixels, which breaks inside branches neighbours don't share. So
+  the shader computes the derivatives once, outside the branches.
+* Real games usually paint the weights into a **splat map** texture (by hand
+  or from simulations like erosion); ours are computed from height and slope,
+  so the map size doesn't matter.
+
+Things to try:
+
+* Fly close to a cliff and toggle **Triplanar**: streaks vs. rock.
+* Toggle **Height blending** where grass meets rock.
+* **Tint: Materials** shows the weights: yellow sand, green grass, red rock,
+  white snow.
+* Change **Texture size**: small = fine but repetitive from afar.
 
 ## Step 6 (done): detail noise
 
@@ -286,7 +330,9 @@ Recommended order:
    stays detailed even on coarse LOD geometry.
 6. ✅ **Detail noise**. Procedural noise below the heightmap's resolution:
    extra CDLOD levels for geometry, and per-pixel slopes for lighting.
-7. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+7. ✅ **Texture splatting**. Tiling material textures blended per pixel, with
+   triplanar mapping and height blending.
+8. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't
