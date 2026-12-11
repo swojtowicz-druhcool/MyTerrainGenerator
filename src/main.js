@@ -9,6 +9,15 @@ import { buildMaterialTextures } from './materials.js'; // [TEXTURE SPLATTING]
 import { erodeHeightfield } from './erosion.js'; // [EROSION]
 import { buildWater } from './water.js'; // [WATER]
 
+// =============================================================================
+// [ATMOSPHERE] What changed in this file
+// BEFORE: nothing about the sky; the renderer used a fixed fog colour.
+// NOW: two new panel settings, both instant (DRAW_ONLY, just uniforms and
+//   a small sky texture): "Atmospheric scattering" (K) and Visibility (km of
+//   haze), passed to renderer.render(). The stats show how often the sky
+//   texture was rebuilt (it only is when the sun, haze or camera height change).
+// =============================================================================
+
 
 // Above this grid size a rebuild takes seconds, so sliders only rebuild when
 // you let go of them instead of on every tick of the drag.
@@ -108,6 +117,9 @@ function readParams() {
   params.sunElevation = parseFloat($('sunElevation').value);
   params.sunAzimuth = parseFloat($('sunAzimuth').value);
   params.shadowSoftness = parseFloat($('shadowSoftness').value);
+  // [ATMOSPHERE]
+  params.atmosphere = $('atmosphere').checked;
+  params.visibility = parseFloat($('visibility').value);
   // [EROSION]
   params.erosion = $('erosion').checked;
   params.erosionDensity = parseFloat($('erosionDensity').value);
@@ -279,7 +291,8 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'detail', 'detailLevels', 'detailStrength', // [DETAIL NOISE]
                            'splat', 'texScale', 'triplanar', 'heightBlend', // [TEXTURE SPLATTING]
                            'shadows', 'sunElevation', 'sunAzimuth', 'shadowSoftness', // [SHADOWS]
-                           'seaLevel']); // [WATER] the sea is just a level in the shader
+                           'seaLevel', // [WATER] the sea is just a level in the shader
+                           'atmosphere', 'visibility']); // [ATMOSPHERE]
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {
@@ -313,7 +326,8 @@ window.addEventListener('keydown', (e) => {
                    KeyT: 'splat',                                                    // [TEXTURE SPLATTING] T
                    KeyH: 'shadows',                                                  // [SHADOWS] H
                    KeyR: 'erosion',                                                  // [EROSION] R
-                   KeyO: 'water' }[e.code];                                          // [WATER] O
+                   KeyO: 'water',                                                    // [WATER] O
+                   KeyK: 'atmosphere' }[e.code];                                     // [ATMOSPHERE] K
   if (toggle) {
     $(toggle).checked = !$(toggle).checked;
     if (toggle === 'erosion' || toggle === 'water') regenerate(); // [EROSION] [WATER] change the terrain itself
@@ -336,6 +350,7 @@ function heightAboveGround(p) {
 let last = performance.now();
 let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0, selectMs = 0;
 let shadowRebuilds = 0; // [SHADOWS] how often the shadow map was rebuilt
+let skyRebuilds = 0;    // [ATMOSPHERE] how often the sky texture was rebuilt
 let frozenCameraPos = null; // [GEOMIPMAPPING] LOD distances measured from here when frozen
 
 function frame(now) {
@@ -405,10 +420,14 @@ function frame(now) {
     water: params.water,
     seaLevel: params.seaLevel,
     time: now / 1000,
+    // [ATMOSPHERE]
+    atmosphere: params.atmosphere,
+    visibility: params.visibility,
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
   selectMs = selectMs * 0.9 + r.selectMs * 0.1;
   if (r.shadowRebuilt) shadowRebuilds++; // [SHADOWS]
+  if (r.skyRebuilt) skyRebuilds++;       // [ATMOSPHERE]
 
   const gpu = renderer.timerExt
     ? (renderer.gpuMs === null ? '…' : renderer.gpuMs.toFixed(2) + ' ms')
@@ -432,6 +451,7 @@ function frame(now) {
     // [SHADOWS] rebuilt only when sun, height or terrain change: watch this
     // number stay still while you fly, and climb while you drag the sun.
     (params.shadows ? `shadow map ${r.shadowSize}², rebuilt ${shadowRebuilds}×\n` : '') +
+    (params.atmosphere ? `sky texture 128×64, rebuilt ${skyRebuilds}×\n` : '') + // [ATMOSPHERE]
     genStats;
   requestAnimationFrame(frame);
 }

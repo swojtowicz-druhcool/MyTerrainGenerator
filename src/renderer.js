@@ -122,6 +122,27 @@
 // lowest ground are skipped. uploadWater() uploads the water surface map.
 // =============================================================================
 //
+// =============================================================================
+// [ATMOSPHERE] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: the "sky" was the clear colour (a flat light blue), the sunlight
+//   was a fixed warm white, the ambient light a fixed blue-grey, and far
+//   away things faded to that flat colour with distance (exponential fog):
+//       outColor = mix(lit, uFogColor, fog);
+// NOW (atmosphere.js does the physics):
+//   - The SKY is drawn first, a full-screen triangle behind everything: each
+//     pixel looks up its direction in a sky texture computed by scattering
+//     sunlight through the air. Blue overhead, pale at the horizon, a glow
+//     around the sun, orange/red when the sun is low.
+//   - SUNLIGHT colour = what survives the trip through the air (uSunColor).
+//   - AMBIENT light = the average colour of the sky (skyAmbient()).
+//   - FOG is replaced by AERIAL PERSPECTIVE: the air between the eye and a
+//     surface dims it and adds the horizon sky's light, per colour channel,
+//     depending on how much air (thick near the ground) is in between.
+//   - WATER reflects the real sky (skyColor of the reflected direction).
+//   "Atmosphere" off (K) = exactly the old look.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -131,11 +152,12 @@
 //      shader once per pixel each triangle covers.
 
 import { extractFrustumPlanes, boxInFrustum } from './frustum.js'; // [FRUSTUM CULLING]
-import { invert, transformPoint } from './math.js';
+import { invert, transformPoint, multiply } from './math.js';
 import { selectLevels } from './lod.js'; // [GEOMIPMAPPING]
 import { computeRanges, selectNodes } from './cdlod.js'; // [CDLOD]
 import { TerrainShadows } from './shadows.js'; // [SHADOWS]
 import { buildWaterBounds } from './water.js'; // [WATER]
+import { Atmosphere, ATMOSPHERE_GLSL } from './atmosphere.js'; // [ATMOSPHERE]
 import { DETAIL_GLSL, DETAIL_WAVELENGTH, MAX_DETAIL_OCTAVES, EXTRA_NORMAL_OCTAVES, detailBound } from './detail.js'; // [DETAIL NOISE]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
@@ -356,6 +378,9 @@ uniform bool uUseErosionMap;
 uniform sampler2D uErosionMap;  // RG8: R = water flow, G = sediment (erosion.js)
 uniform float uErosionScale;    // erosion-map texels per heightmap texel
 uniform bool uShowErosion;      // debug view
+// [ATMOSPHERE] uAtmosphere, uSkyLut, uSunColor, skyColor(), skyAmbient(),
+// aerialPerspective(): see atmosphere.js.
+${ATMOSPHERE_GLSL}
 
 ${DETAIL_GLSL}
 
@@ -562,12 +587,23 @@ void main() {
     vec2 uv = (texel * uShadowScale + 0.5) / vec2(textureSize(uShadowMap, 0));
     diffuse *= texture(uShadowMap, uv).r;
   }
-  vec3 lit = albedo * (vec3(1.0, 0.95, 0.85) * diffuse + vec3(0.25, 0.30, 0.40));
+  // [ATMOSPHERE] BEFORE: always the fixed colours of the "else" branch.
+  // NOW: sunlight coloured by the air it crossed, ambient = the average sky.
+  vec3 lit;
+  if (uAtmosphere) lit = albedo * (uSunColor * diffuse + skyAmbient() * 0.6);
+  else lit = albedo * (vec3(1.0, 0.95, 0.85) * diffuse + vec3(0.25, 0.30, 0.40));
+  bool debugView = uChunkTint != vec3(0.0) || uShowWeights || uShowErosion;
+
+  // [ATMOSPHERE] BEFORE: always the distance fog below. NOW: aerial perspective.
+  if (uAtmosphere && !debugView) {
+    outColor = vec4(aerialPerspective(lit, uCameraPos, vWorldPos), 1.0);
+    return;
+  }
 
   // --- Distance fog ---
   float dist = length(vWorldPos - uCameraPos);
   float fog = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
-  if (uChunkTint != vec3(0.0) || uShowWeights || uShowErosion) fog = 0.0; // [GEOMIPMAPPING] debug views: no fog
+  if (debugView) fog = 0.0; // [GEOMIPMAPPING] debug views: no fog
   outColor = vec4(mix(lit, uFogColor, fog), 1.0);
 }
 `;
@@ -608,7 +644,7 @@ uniform float uHeightScale;
 uniform bool uShadows;               // [SHADOWS] no sun glint in shadow
 uniform sampler2D uShadowMap;
 uniform float uShadowScale;
-
+${ATMOSPHERE_GLSL} // [ATMOSPHERE]
 ${DETAIL_GLSL}
 
 out vec4 outColor;
@@ -658,9 +694,17 @@ void main() {
   vec3 r = reflect(-toEye, n);
   vec3 sky = mix(uFogColor, vec3(0.22, 0.42, 0.75), clamp(r.y * 2.0, 0.0, 1.0));
   float glint = pow(max(dot(r, uSunDir), 0.0), 400.0) * 6.0 * sun;
+  // [ATMOSPHERE] BEFORE: always the made-up gradient above. NOW: the real sky
+  // in the reflected direction, and a glint the colour of the sunlight.
+  if (uAtmosphere) {
+    sky = skyColor(r);
+    glint = pow(max(dot(r, uSunDir), 0.0), 400.0) * 5.0 * sun;
+  }
 
   // --- The water body: dark blue-green, lit a little by the sun ---
   vec3 body = vec3(0.02, 0.09, 0.11) * (0.35 + 0.65 * sun * max(uSunDir.y, 0.0) * 2.0);
+  if (uAtmosphere) // [ATMOSPHERE] lit by the coloured sun and the sky instead
+    body = vec3(0.02, 0.09, 0.11) * (uSunColor * 1.3 * sun * max(uSunDir.y, 0.0) + skyAmbient() * 0.6);
   float opacity = 1.0 - exp(-depth * 0.8);              // 63% at 1.25 m
 
   vec3 color = mix(body, sky, fresnel);
@@ -675,6 +719,15 @@ void main() {
   // --- Fog, same as the terrain ---
   float dist = length(vWorldPos - uCameraPos);
   float fog = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+  if (uAtmosphere) {
+    // [ATMOSPHERE] Aerial perspective instead. The glint is light FROM the
+    // sun, so it's dimmed by the air (black in, the dimming out) and coloured.
+    vec3 seen = aerialPerspective(color, uCameraPos, vWorldPos);
+    vec3 dim = aerialPerspective(vec3(1.0), uCameraPos, vWorldPos) - aerialPerspective(vec3(0.0), uCameraPos, vWorldPos);
+    color = seen;
+    outColor = vec4(color * alpha + glint * uSunColor * dim, alpha);
+    return;
+  }
   color = mix(color, uFogColor, fog);
   glint *= 1.0 - fog;
 
@@ -749,7 +802,9 @@ export class TerrainRenderer {
                         // [SHADOWS]
                         'uShadows', 'uShadowMap', 'uShadowScale',
                         // [EROSION]
-                        'uUseErosionMap', 'uErosionMap', 'uErosionScale', 'uShowErosion']) {
+                        'uUseErosionMap', 'uErosionMap', 'uErosionScale', 'uShowErosion',
+                        // [ATMOSPHERE]
+                        'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor']) {
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
 
@@ -776,6 +831,7 @@ export class TerrainRenderer {
     // [SHADOWS] The shadow-map builder, and a counter that changes with every
     // new terrain (so the shadow map knows it must be rebuilt).
     this.shadows = new TerrainShadows(gl);
+    this.atmosphere = new Atmosphere(gl); // [ATMOSPHERE] sky texture + sky shader
     this.terrainVersion = 0;
 
     this.erosionMap = null; // [EROSION] flow + sediment texture (uploadErosionMap)
@@ -790,7 +846,8 @@ export class TerrainRenderer {
                         'uDetailOctaves', 'uDetailAmplitude', 'uDetailFade', // the same ground as the terrain
                         'uHeightmap', 'uWaterMap', 'uWaterScale', 'uSeaLevel',
                         'uCameraPos', 'uSunDir', 'uFogColor', 'uFogDensity', 'uTime',
-                        'uShadows', 'uShadowMap', 'uShadowScale']) {
+                        'uShadows', 'uShadowMap', 'uShadowScale',
+                        'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor']) { // [ATMOSPHERE]
       this.waterUniforms[name] = gl.getUniformLocation(this.waterProgram, name);
     }
     this.waterMap = null;
@@ -1100,7 +1157,8 @@ export class TerrainRenderer {
            detail, detailLevels, detailStrength, // [DETAIL NOISE]
            splat, texScale, triplanar, heightBlend, // [TEXTURE SPLATTING]
            shadows, sunElevation, sunAzimuth, shadowSoftness, // [SHADOWS]
-           water, seaLevel, time }) { // [WATER]
+           water, seaLevel, time, // [WATER]
+           atmosphere, visibility }) { // [ATMOSPHERE]
     const gl = this.gl;
     const fog = [0.62, 0.74, 0.86];
 
@@ -1246,8 +1304,23 @@ export class TerrainRenderer {
       });
     }
 
+    // [ATMOSPHERE] Sun colour + (if the sun, haze or camera height changed)
+    // a new sky texture. Then the sky itself, behind everything: BEFORE, the
+    // clear colour above was the sky.
+    let skyRebuilt = false;
+    if (atmosphere) {
+      skyRebuilt = this.atmosphere.update({ sunDir, cameraHeight: cameraPos[1], visibilityKm: visibility });
+      // Screen -> direction. The camera's translation is taken out first
+      // (multiply by a translation to the camera, in JS doubles), so the
+      // directions stay precise even 30 km from the world's centre.
+      const toCamera = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, cameraPos[0], cameraPos[1], cameraPos[2], 1];
+      this.atmosphere.drawSky(invert(multiply(viewProj, toCamera)), [0, 0, 0], sunDir);
+    }
+
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.uniforms.uViewProj, false, viewProj);
+    if (atmosphere) this.atmosphere.setUniforms(this.uniforms, true); // [ATMOSPHERE]
+    else gl.uniform1i(this.uniforms.uAtmosphere, 0);
     gl.uniform3fv(this.uniforms.uCameraPos, cameraPos);
     gl.uniform1f(this.uniforms.uHeightScale, heightScale);
     gl.uniform3fv(this.uniforms.uSunDir, sunDir); // [SHADOWS] was normalize([0.5, 0.6, 0.3])
@@ -1412,6 +1485,8 @@ export class TerrainRenderer {
       gl.uniform3fv(u.uFogColor, fog);
       gl.uniform1f(u.uFogDensity, 1.0 / worldSize);
       gl.uniform1f(u.uTime, time);
+      if (atmosphere) this.atmosphere.setUniforms(u, true); // [ATMOSPHERE]
+      else gl.uniform1i(u.uAtmosphere, 0);
       gl.uniform1i(u.uHeightmap, 0);      // textures: same units as the terrain pass
       gl.uniform1i(u.uShadowMap, 3);
       gl.uniform1i(u.uShadows, shadows && this.shadows.texture ? 1 : 0);
@@ -1457,6 +1532,7 @@ export class TerrainRenderer {
       selectMs,        // [CDLOD] culling + LOD selection together
       shadowRebuilt,   // [SHADOWS] true in frames where the shadow map was rebuilt
       shadowSize: this.shadows.size,
+      skyRebuilt,      // [ATMOSPHERE] true in frames where the sky texture was rebuilt
     };
   }
 

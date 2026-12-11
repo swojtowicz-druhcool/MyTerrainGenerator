@@ -33,6 +33,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 4e | `src/detail.js` | Detail noise: GLSL gradient noise with derivatives, shared by both shaders |
 | 4f | `src/materials.js` | Texture splatting: procedural, tileable material textures (sand, grass, rock, snow) |
 | 4g | `src/shadows.js` | Shadows: a GPU pass that walks the heightmap towards the sun, into a shadow texture |
+| 4h | `src/atmosphere.js` | Atmospheric scattering: the sky texture, sunlight colour, aerial perspective, the sky shader |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -77,6 +78,69 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 11 (done): atmospheric scattering
+
+Every change is tagged **`[ATMOSPHERE]`**. The new file `src/atmosphere.js`
+opens with an explanation.
+
+Before, the sky was the clear colour, the sun a fixed white, and distance fog
+faded everything to that same flat blue. Now the light is **scattered by the
+air**, the way real sunlight is:
+
+* **Rayleigh** (air molecules) scatters blue about 5× more than red: blue sky;
+  and sunlight that crossed a lot of air has lost its blue: orange sunsets.
+* **Mie** (haze, dust) scatters every colour the same way, mostly *forward*:
+  the white glow around the sun. The **Visibility** slider sets how much haze.
+* **Ozone** absorbs a little orange-green. At sunset it keeps the sky overhead
+  blue instead of grey.
+
+Three uses, from cheap to expensive:
+
+1. **Sunlight colour** (CPU, once per frame): how much of each colour survives
+   the path from space to the camera = `exp(−optical depth)`. White at noon,
+   orange-red near the horizon. A simple **auto exposure** brightens low-sun
+   scenes, up to 4×.
+2. **The sky** (GPU, into a small 128×64 texture, rebuilt only when the sun,
+   haze or camera height change): for each direction, march along the view
+   ray; at each step, a second march towards the sun tells how much light
+   arrives there, and the **phase functions** tell how much of it turns
+   towards the eye. This is **single scattering** (Nishita 1993 / O'Neil 2005).
+   Samples are spaced quadratically, dense near the eye: rays to the horizon
+   are 1000 km long, and evenly spaced samples skip the near air and come out
+   dark and banded. The sky is drawn as one full-screen triangle behind
+   everything; the water reflects it, and its average is the ambient light.
+3. **Aerial perspective** (per pixel; replaces the fog): the air between the
+   eye and a mountain dims it and adds the horizon sky's light, per colour:
+   `seen = colour × T + horizon × (1 − T)`. Density falls off exponentially
+   with height, so the amount of air on the segment has an exact formula (no
+   marching). Valleys are hazier than peaks; blue fades first, so distant
+   ridges turn blue. Because the haze colour *is* the horizon sky, the
+   terrain melts into the sky at the horizon.
+
+| Where | What changed |
+|-------|--------------|
+| `src/atmosphere.js` | **New.** Scattering GLSL (Rayleigh, Mie, ozone, phase functions, ray-sphere), the sky texture pass, the sky shader, `sunTransmittance` (CPU), `ATMOSPHERE_GLSL` (`skyColor`, `skyAmbient`, `aerialPerspective`) for the other shaders |
+| `src/renderer.js` | Sky drawn first; terrain lit by `uSunColor` + sky ambient; fog → aerial perspective (terrain and water); water reflects `skyColor(r)`; with Atmosphere off, the old look |
+| `src/main.js`, `index.html` | Atmosphere section: toggle (K) and Visibility (km), both instant; "sky texture rebuilt" stat |
+
+Cost: the sky texture (128×64 pixels × 32 × 12 samples) is rebuilt only when
+something it depends on changes. Every frame pays for one full-screen sky pass
+and a few `exp()`s per terrain pixel.
+
+Things to try:
+
+* **32 km world**, Height ~1500 m, fly up high: blue distant ridges, a pale
+  horizon, a deep blue zenith.
+* Drag **Sun elevation** down to 3°, then look towards the sun and away from it.
+* **Visibility** at 5 km: a hazy summer day. At 200 km: crisp mountain air.
+* Toggle **K** to compare with the old flat fog.
+* On a **1 km world** there's barely any haze: there isn't enough air in 1 km.
+  That's physically right, and it's why scale is so hard to judge in small scenes.
+* Ideas to go further: **multiple scattering** (light bounced more than once:
+  brighter twilight), precomputed **transmittance and scattering tables**
+  (Bruneton 2008, Hillaire 2020) so the atmosphere can be seen from space,
+  **night** (the sun below the horizon, stars, moonlight), **clouds**.
 
 ## Step 10 (done): water
 
@@ -508,11 +572,14 @@ Recommended order:
    valleys; its flow and sediment map paints the terrain.
 10. ✅ **Water**. Sea, lakes (priority-flood) and rivers (flow accumulation,
     carved channels), drawn as a blended second pass over the CDLOD nodes.
-11. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+11. ✅ **Atmospheric scattering**. A physically based sky (Rayleigh, Mie, ozone)
+    in a small texture, sunlight coloured by the air, and aerial perspective
+    instead of fog.
+12. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't
    available in WebGL/WebGPU.
 
-Other directions worth exploring: atmospheric
-scattering (a real sky), infinite/streaming terrain (a natural fit with chunks).
+Other directions worth exploring: clouds, a day/night cycle, infinite/streaming
+terrain (a natural fit with chunks).
