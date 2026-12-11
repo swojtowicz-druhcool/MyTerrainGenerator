@@ -57,6 +57,20 @@
 // =============================================================================
 //
 // =============================================================================
+// [WEATHER] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: the sky was always the clear-sky scattering result.
+// NOW: two numbers from weather.js, both in ATMOSPHERE_GLSL (so the sky,
+//   haze, reflections, cloud lighting and ambient light all follow them):
+//   - uOvercast (0..1): an overcast sky is grey, not blue: thick cloud
+//     scatters all colours equally and hides the sun. skyColor() and
+//     skyAmbient() blend towards a grey of the same brightness (a bit
+//     darker). The CPU side also dims the main light and the sun's disc,
+//     and the sky shader hides the moon and stars.
+//   - uFlash (0..): lightning. Added to the sky colour and ambient light.
+// =============================================================================
+//
+// =============================================================================
 // [DAY/NIGHT] What changed in this file
 // -----------------------------------------------------------------------------
 // BEFORE: one light, the sun, always above the horizon.
@@ -187,6 +201,15 @@ uniform float uBetaM;
 uniform vec3 uSunColor;            // sunlight after the trip through the air (CPU)
                                    // [DAY/NIGHT] = the MAIN light: moonlight at night
 uniform vec3 uNightSky;            // [DAY/NIGHT] added to the sky and ambient at night
+uniform float uOvercast;           // [WEATHER] 0 clear .. 1 grey overcast
+uniform float uFlash;              // [WEATHER] lightning flash brightness
+
+// [WEATHER] Overcast: towards a slightly blue-grey of the same brightness
+// ("bright" = 1 for the sky you see). Lightning: a bluish-white flash on top.
+vec3 weatherSky(vec3 c, float bright) {
+  float grey = dot(c, vec3(0.3, 0.59, 0.11));
+  return mix(c, grey * bright * vec3(0.93, 0.95, 1.0), uOvercast) + uFlash * vec3(0.55, 0.6, 0.75);
+}
 
 // Sky colour in a direction (upper hemisphere; below the horizon -> horizon).
 // v = sqrt(elevation / 90deg): more texture rows near the horizon, where the
@@ -195,12 +218,15 @@ vec3 skyColor(vec3 dir) {
   float azimuth = atan(dir.z, dir.x);
   float elevation = asin(clamp(dir.y, 0.0, 1.0));
   vec2 uv = vec2(azimuth / 6.2831853 + 0.5, sqrt(elevation / 1.5707963));
-  return textureLod(uSkyLut, uv, 0.0).rgb + uNightSky * (1.6 - 0.8 * sqrt(max(dir.y, 0.0))); // [DAY/NIGHT]
+  return weatherSky(textureLod(uSkyLut, uv, 0.0).rgb + uNightSky * (1.6 - 0.8 * sqrt(max(dir.y, 0.0))), 1.0); // [DAY/NIGHT] [WEATHER]
 }
 
 // The average sky: the smallest mip level of the sky texture. Ambient light.
 vec3 skyAmbient() {
-  return textureLod(uSkyLut, vec2(0.5, 0.5), 10.0).rgb + uNightSky * 1.5; // [DAY/NIGHT]
+  // [WEATHER] Under overcast the whole sky is a bright grey dome (the clouds
+  // scatter the sunlight down): about 4x the ambient light, which makes
+  // up for the sunlight they block (the eye adapts, like auto exposure).
+  return weatherSky(textureLod(uSkyLut, vec2(0.5, 0.5), 10.0).rgb + uNightSky * 1.5, 4.0); // [DAY/NIGHT] [WEATHER]
 }
 
 // Air (density x metres) on a straight segment between heights h0 and h1 of
@@ -302,10 +328,11 @@ void main() {
     // Darker "seas" (maria): a few soft blotches.
     vec2 q = vec2(dot(side, normalize(cross(uMoonDir, vec3(0.0, 1.0, 0.0)))), side.y) * 3.0;
     float maria = 0.75 + 0.25 * sin(q.x * 2.1 + 1.3) * sin(q.y * 1.7 + 0.4) + 0.08 * sin(q.x * 5.3 - q.y * 4.1);
-    moonColor = uMoonDisc * lit * maria;
+    moonColor = uMoonDisc * lit * maria * (1.0 - uOvercast); // [WEATHER] behind the overcast
+    moonMask *= 1.0 - uOvercast;
   }
   // Glow around the moon (moonlight scattered by haze), brighter at night.
-  color += uMoonDisc * 0.06 * pow(max(cosMoon, 0.0), 800.0) * uNight;
+  color += uMoonDisc * 0.06 * pow(max(cosMoon, 0.0), 800.0) * uNight * (1.0 - uOvercast); // [WEATHER]
 
   // [DAY/NIGHT] Stars: the celestial sphere is cut into cells (180 per
   // radian); a few cells hold a star at a random spot. The direction is
@@ -325,7 +352,7 @@ void main() {
       float star = (1.0 - smoothstep(0.08, 0.3, d)) * brightness * twinkle *
                    uNight * smoothstep(0.0, 0.25, dir.y) * (1.0 - smoothstep(0.03, 0.15, skyBrightness));
       vec3 tint = mix(vec3(1.0, 0.85, 0.7), vec3(0.75, 0.85, 1.0), hash13(cell + 5.5));
-      color += star * tint * (1.0 - moonMask);
+      color += star * tint * (1.0 - moonMask) * (1.0 - uOvercast); // [WEATHER] no stars through cloud
     }
   }
   // The moon hides what's behind it (its dark side shows only the sky glow).
@@ -385,7 +412,8 @@ export class Atmosphere {
     this.skyProgram = program(gl, FULLSCREEN_VERTEX_SHADER, SKY_FRAGMENT_SHADER,
       ['uInverseViewProj', 'uCameraPos', 'uSunDir', 'uViewport', 'uSkyLut', 'uBetaR', 'uBetaM',
        'uSunColor', 'uAtmosphere',
-       'uNightSky', 'uSunDisc', 'uMoonDir', 'uMoonDisc', 'uStarMatrix', 'uNight', 'uTime']); // [DAY/NIGHT]
+       'uNightSky', 'uSunDisc', 'uMoonDir', 'uMoonDisc', 'uStarMatrix', 'uNight', 'uTime', // [DAY/NIGHT]
+       'uOvercast', 'uFlash']); // [WEATHER]
     this.vao = gl.createVertexArray();
 
     // The sky texture: RGBA8 (already tone-mapped to 0..1), mipmapped (the
@@ -410,7 +438,8 @@ export class Atmosphere {
   // texture if the sun, haze or camera height (in 250 m steps) changed.
   // [DAY/NIGHT] Also: the moon and which light is the main one (daynight.js
   // mainLight), for the light colour, the night sky and the moon's disc.
-  update({ sunDir, cameraHeight, visibilityKm, moonDir, moonIllumination, light }) {
+  // [WEATHER] And the weather (overcast, lightning flash) from weather.js.
+  update({ sunDir, cameraHeight, visibilityKm, moonDir, moonIllumination, light, overcast = 0, flash = 0 }) {
     const gl = this.gl;
     const betaM = mieFromVisibility(visibilityKm);
     const sun = sunTransmittance(sunDir, cameraHeight, betaM);
@@ -429,10 +458,14 @@ export class Atmosphere {
     const moonT = sunTransmittance(moonDir, cameraHeight, betaM);
     const moonLight = MOON_LIGHT.map((c, i) => c * moonT[i] * moonIllumination * light.nightFade);
     const moonUp = Math.min(Math.max(moonDir[1] * 3, 0), 1);
+    // [WEATHER] Overcast: much less direct light (clouds on also shade the
+    // ground themselves), and the sun's disc is hidden.
+    const direct = 1 - 0.6 * overcast;
     this.params = {
       betaR: RAYLEIGH_BETA, betaM,
-      sunColor,                                             // the sun's disc
-      lightColor: light.useMoon ? moonLight : sunColor,     // [DAY/NIGHT] the main light
+      sunColor: sunColor.map((c) => c * (1 - overcast)),   // the sun's disc [WEATHER] hidden by overcast
+      lightColor: (light.useMoon ? moonLight : sunColor).map((c) => c * direct), // [DAY/NIGHT] the main light [WEATHER] dimmed
+      overcast, flash, // [WEATHER]
       nightSky: NIGHT_SKY.map((c, i) => light.night * (c + MOONLIT_SKY[i] * moonIllumination * moonUp)),
       moonDisc: moonT.map((t) => t * 0.9 * (0.35 + 0.65 * light.night)),
       night: light.night,
@@ -476,6 +509,8 @@ export class Atmosphere {
     gl.uniform1f(u.uBetaM, this.params.betaM);
     gl.uniform3fv(u.uSunColor, this.params.lightColor); // [DAY/NIGHT] was sunColor
     gl.uniform3fv(u.uNightSky, this.params.nightSky);   // [DAY/NIGHT]
+    gl.uniform1f(u.uOvercast, this.params.overcast);    // [WEATHER]
+    gl.uniform1f(u.uFlash, this.params.flash);          // [WEATHER]
   }
 
   // Draw the sky behind everything (call first, depth test off).

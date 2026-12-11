@@ -36,6 +36,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 4h | `src/atmosphere.js` | Atmospheric scattering: the sky texture, sunlight colour, aerial perspective, the sky shader |
 | 4i | `src/clouds.js` | Volumetric clouds: 3D noise, the ray march, the scene framebuffer, compositing |
 | 4j | `src/daynight.js` | Day/night: sun and moon positions from time, latitude and season; star rotation; which light is the main one |
+| 4k | `src/weather.js` | Weather: presets and transitions, wet ground and snow cover over time, lightning, rain/snow particles |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -80,6 +81,75 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 14 (done): weather
+
+Every change is tagged **`[WEATHER]`**. The new file `src/weather.js` opens
+with an explanation.
+
+Weather in a game is mostly *not* a simulation: it's a handful of numbers that
+many shaders listen to, plus a few effects that sell them.
+
+* **Presets and transitions.** Clear, Fair, Overcast, Rain, Thunderstorm,
+  Snow, Fog. A preset is just values for sliders we already had (cloud
+  coverage, density, base, wind, visibility) plus the new precipitation. Picking
+  one blends there over "Change over" seconds, and the sliders move while it
+  happens, so you can see what each weather actually is.
+* **Overcast.** From the cloud coverage. In `ATMOSPHERE_GLSL`, `skyColor` and
+  `skyAmbient` blend towards grey, so the sky, the haze, water reflections,
+  cloud lighting and ambient light all change together. The sun's disc, moon
+  and stars are hidden and direct light is dimmed, but the grey dome gives
+  *more* ambient light: overcast days are soft and shadowless, not dark.
+* **Wet ground and snow cover build up over time** (much faster than real life):
+  wetness rises while it rains and dries when it stops; snow cover grows while
+  it snows and melts afterwards, which makes the ground wet. In the terrain shader:
+  * wet ground is **darker** (water fills the pores) and slightly shiny;
+  * **puddles** form on flat ground (noise, plus where the erosion map says
+    water flows). They are flat mirrors with Fresnel, a sky reflection, a sun
+    glint and **rain ripples**: rings spreading from random drops in a grid of
+    cells (`rainRipples` in `WEATHER_GLSL`, also used on lakes and rivers);
+  * **snow cover** pushes the material weights to snow on ground flat enough
+    to hold it, starting at the peaks: the **snow line comes down** as the
+    cover grows, with noisy edges.
+* **Rain and snow particles: no vertex buffer at all.** One
+  `drawArraysInstanced(TRIANGLES, 0, 6, count)`: each instance builds a random
+  start position from `gl_InstanceID` with a hash, moves it by
+  `velocity × time`, and **wraps it with `mod()` into a box around the
+  camera**. A drop that falls out of the bottom comes back at the top, so it
+  rains wherever you fly, and the GPU stores nothing. Rain is a streak from
+  where the drop was 60 ms ago (motion blur); snow is a soft, fluttering dot.
+  The particles fade above the cloud base. With clouds on they're drawn
+  *after* the clouds (rain is in front of them), testing the scene's depth
+  texture by hand.
+* **Lightning**: a strike is 2–4 flashes a few tens of milliseconds apart,
+  each fading in 60 ms. That flicker is what makes it read as lightning. One
+  number, `uFlash`, brightens the sky and ambient light, so the clouds and
+  land light up together.
+* **Wind**: the cloud wind also tilts the rain and makes waves bigger.
+
+| Where | What changed |
+|-------|--------------|
+| `src/weather.js` | **New.** Presets, `Weather` (transitions, wetness/snow over time, lightning), `WEATHER_GLSL` (rain ripples), `Precipitation` (instanced particles) |
+| `src/atmosphere.js` | `uOvercast` and `uFlash` in `skyColor`/`skyAmbient`; dimmer light, hidden sun disc, moon and stars under overcast |
+| `src/renderer.js` | Terrain: snow cover, wetness, puddles with reflections. Water: rain ripples, wind waves. The particle pass (before or after the clouds). Atmosphere off: the fog greys and flashes |
+| `src/clouds.js` | The march shader gets `uOvercast`/`uFlash` (its sky light) |
+| `src/main.js`, `index.html` | Weather section: preset (X), change-over time, precipitation, snow/rain, lightning, wet ground, snow cover; the transition drives the sliders |
+
+Things to try:
+
+* Weather: Rain. Watch the sliders slide, then the ground darken and puddles
+  appear. Fly low (Q) over flat ground and lakes to see the ripples.
+* Snow, Change over 0, then drag Snow cover slowly from 0 to 1: the snow line
+  comes down the mountains. Then pick Clear and watch it melt (and the ground
+  get wet).
+* Thunderstorm at dusk (Time of day 20:30): the flashes light up the clouds.
+* Fog: Visibility 2 km, almost no sky. Then try Snow + Fog-like visibility for
+  a whiteout.
+* Turn clouds off (U) in the rain: the overcast still greys the sky.
+* Ideas to go further: wind-driven cloud *shapes* (anvils, fronts moving in),
+  rain shafts visible in the distance, splashes where drops hit, footprints of
+  snow on water (ice), thunder delayed by distance (sound travels ~340 m/s),
+  and a real lightning bolt.
 
 ## Step 13 (done): day/night cycle
 
@@ -725,11 +795,14 @@ Recommended order:
     towards the sun; the scene goes through a framebuffer with a depth texture.
 13. ✅ **Day/night cycle**. Sun and moon from time, latitude and season; the
     moon lights the night; stars turn around the pole.
-14. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+14. ✅ **Weather**. Presets that blend the cloud and haze settings; rain and
+    snow as instanced particles wrapped around the camera; wet ground,
+    puddles, snow cover that build up over time; lightning.
+15. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't
    available in WebGL/WebGPU.
 
-Other directions worth exploring: weather (rain, snow cover), infinite/streaming
+Other directions worth exploring: vegetation (instanced grass and trees), infinite/streaming
 terrain (a natural fit with chunks).

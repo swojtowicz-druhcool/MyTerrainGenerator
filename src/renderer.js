@@ -173,6 +173,27 @@
 //   rebuilt only when it has moved a visible amount.
 // =============================================================================
 //
+// =============================================================================
+// [WEATHER] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: the ground was always dry, water waves only moved with the flow
+//   and a fixed breeze, and nothing fell from the sky.
+// NOW: render() takes a "weather" object (weather.js Weather.frame()):
+//   - TERRAIN shader: SNOW COVER pushes the material weights towards snow on
+//     flat-enough ground, from the top down (a descending snow line);
+//     WETNESS darkens the ground and adds a faint sky reflection; PUDDLES on
+//     flat ground are mirrors with rain ripples (WEATHER_GLSL).
+//   - WATER shader: rain ripples, and bigger waves in strong wind.
+//   - ATMOSPHERE: overcast and lightning flash (atmosphere.js) are passed on
+//     to the sky texture's users; with the atmosphere off, the fog colour
+//     greys and flashes instead.
+//   - A new last pass: RAIN/SNOW PARTICLES (weather.js Precipitation). With
+//     clouds off it's drawn after the water (normal depth test). With
+//     clouds on, after the clouds are composited onto the canvas (rain is
+//     in FRONT of the clouds), testing depth by hand against the scene's
+//     depth texture.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -190,6 +211,7 @@ import { buildWaterBounds } from './water.js'; // [WATER]
 import { Atmosphere, ATMOSPHERE_GLSL } from './atmosphere.js'; // [ATMOSPHERE]
 import { Clouds, CLOUD_GLSL, CLOUD_UNIFORMS } from './clouds.js'; // [CLOUDS]
 import { mainLight, anglesOf, sunFromAngles } from './daynight.js'; // [DAY/NIGHT]
+import { Precipitation, WEATHER_GLSL } from './weather.js'; // [WEATHER]
 import { DETAIL_GLSL, DETAIL_WAVELENGTH, MAX_DETAIL_OCTAVES, EXTRA_NORMAL_OCTAVES, detailBound } from './detail.js'; // [DETAIL NOISE]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
@@ -411,6 +433,7 @@ uniform sampler2D uErosionMap;  // RG8: R = water flow, G = sediment (erosion.js
 uniform float uErosionScale;    // erosion-map texels per heightmap texel
 uniform bool uShowErosion;      // debug view
 uniform float uDaylight;        // [DAY/NIGHT] atmosphere off: 1 day .. small at night
+${WEATHER_GLSL} // [WEATHER] wetness, snow cover, rain ripples
 // [ATMOSPHERE] uAtmosphere, uSkyLut, uSunColor, skyColor(), skyAmbient(),
 // aerialPerspective(): see atmosphere.js.
 ${ATMOSPHERE_GLSL}
@@ -485,6 +508,7 @@ void main() {
   // Octaves smaller than ~2 pixels would just flicker, so they fade out:
   // "footprint" = how many texels one pixel covers here.
   // ===========================================================================
+  vec3 nMacro = n; // [WEATHER] the smooth normal, before the small bumps: where puddles can lie
   if (uDetailAmplitude > 0.0) {
     vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
     float footprint = max(length(dFdx(texel)), length(dFdy(texel)));
@@ -542,6 +566,19 @@ void main() {
     w = mix(w, vec4(1.0 - w.w, 0.0, 0.0, w.w), sediment);
   }
 
+  // [WEATHER] SNOW COVER. A snow line that comes down as the cover grows:
+  // at 0.3 only the peaks, at 1.0 everything down to the beach. Snow only
+  // sticks where it's flat enough (here: steeper than ~40 degrees stays
+  // bare), and noise breaks up both edges into drifts and patches.
+  if (uSnowCover > 0.0) {
+    vec2 q = vWorldPos.xz;
+    float patchy = 0.6 * gradientNoise(q / 37.0).x + 0.3 * gradientNoise(q / 11.0).x;
+    float snowLine = 1.0 - 1.15 * uSnowCover;               // in 0..1 heights
+    float above = smoothstep(snowLine - 0.04, snowLine + 0.04, hRule + 0.08 * patchy);
+    float flatEnough = smoothstep(0.62, 0.82, n.y + 0.12 * patchy);
+    w = mix(w, vec4(0.0, 0.0, 0.0, 1.0), above * flatEnough);
+  }
+
   vec3 sand  = vec3(0.76, 0.70, 0.50);
   vec3 grass = vec3(0.25, 0.45, 0.18);
   vec3 rock  = vec3(0.42, 0.38, 0.34);
@@ -591,6 +628,22 @@ void main() {
   // [EROSION] Water channels: darker, damp soil (less on snow and rock).
   albedo *= 1.0 - 0.35 * smoothstep(0.2, 0.9, erosion.r) * (w.x + w.y);
 
+  // [WEATHER] WET GROUND is darker: water fills the pores, so less light
+  // scatters back out of the surface. Snow doesn't (it's snow).
+  // PUDDLES: on flat ground, where noise says so (more where the erosion
+  // map says water flows). The wetter, the more of the flat ground they
+  // cover. Under a puddle it's darker still.
+  float wet = uWetness * (1.0 - w.w);
+  float puddle = 0.0;
+  float footprint = length(fwidth(vWorldPos.xz));  // metres per pixel (outside any if: derivatives)
+  if (wet > 0.0) {
+    vec2 q = vWorldPos.xz;
+    float noise = gradientNoise(q / 12.0).x + 0.35 * gradientNoise(q / 4.5 + 17.0).x + 0.6 * erosion.r;
+    float flatness = smoothstep(0.965, 0.99, nMacro.y);
+    puddle = flatness * smoothstep(0.55 - 0.65 * wet, 0.6 - 0.65 * wet, noise) * smoothstep(0.2, 0.5, wet);
+    albedo *= mix(1.0, 0.65, wet) * (1.0 - 0.5 * puddle);
+  }
+
   // [TEXTURE SPLATTING] Debug: show the weights as colours
   // (sand yellow, grass green, rock red, snow white).
   if (uShowWeights) {
@@ -612,6 +665,7 @@ void main() {
 
   // --- Simple lighting: Lambert diffuse + sky ambient ---
   float diffuse = max(dot(n, uSunDir), 0.0);
+  float sunVisible = 1.0; // [WEATHER] shadow x cloud shadow, kept for the puddles' glints
 
   // [SHADOWS] BEFORE: only the line above (does it FACE the sun?).
   // NOW also: does the sun REACH it? Look it up in the shadow map, at this
@@ -620,16 +674,34 @@ void main() {
   if (uShadows) {
     vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
     vec2 uv = (texel * uShadowScale + 0.5) / vec2(textureSize(uShadowMap, 0));
-    diffuse *= texture(uShadowMap, uv).r;
+    sunVisible = texture(uShadowMap, uv).r;  // [WEATHER] was diffuse *= ...
   }
-  diffuse *= cloudShadow(vWorldPos, uSunDir); // [CLOUDS] less sun under a cloud
+  sunVisible *= cloudShadow(vWorldPos, uSunDir); // [CLOUDS] less sun under a cloud
+  diffuse *= sunVisible;
   // [ATMOSPHERE] BEFORE: always the fixed colours of the "else" branch.
   // NOW: sunlight coloured by the air it crossed, ambient = the average sky.
   vec3 lit;
   if (uAtmosphere) lit = albedo * (uSunColor * diffuse + skyAmbient() * 0.6);
   else lit = albedo * (vec3(1.0, 0.95, 0.85) * diffuse * uDaylight +            // [DAY/NIGHT] * uDaylight
-                       vec3(0.25, 0.30, 0.40) * mix(0.1, 1.0, uDaylight));
+                       vec3(0.25, 0.30, 0.40) * mix(0.1, 1.0, uDaylight) + uFlash * 0.5); // [WEATHER] + flash
   bool debugView = uChunkTint != vec3(0.0) || uShowWeights || uShowErosion;
+
+  // [WEATHER] REFLECTIONS on wet ground. A puddle is a flat mirror (its
+  // normal is straight up, plus rain ripples); wet ground is only a little
+  // shiny. Same Fresnel + sky + glint recipe as the water shader.
+  if (wet > 0.0 && !debugView) {
+    vec3 toEye = normalize(uCameraPos - vWorldPos);
+    vec2 ripple = rainRipples(vWorldPos.xz, footprint) * puddle;
+    vec3 pn = normalize(mix(n, vec3(0.0, 1.0, 0.0), puddle) + vec3(-ripple.x, 0.0, -ripple.y));
+    float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(pn, toEye), 0.0), 5.0);
+    vec3 r = reflect(-toEye, pn);
+    vec3 sky = uAtmosphere ? skyColor(r)
+                           : mix(uFogColor, vec3(0.22, 0.42, 0.75), clamp(r.y * 2.0, 0.0, 1.0)) * mix(0.1, 1.0, uDaylight);
+    float shine = max(puddle, 0.25 * wet);
+    lit = mix(lit, sky, fresnel * shine);
+    vec3 light = uAtmosphere ? uSunColor : vec3(1.0, 0.95, 0.85) * uDaylight;
+    lit += light * pow(max(dot(r, uSunDir), 0.0), 300.0) * 4.0 * sunVisible * shine;
+  }
 
   // [ATMOSPHERE] BEFORE: always the distance fog below. NOW: aerial perspective.
   if (uAtmosphere && !debugView) {
@@ -698,6 +770,7 @@ uniform float uWaterScale;
 uniform float uSeaLevel;
 ${ATMOSPHERE_GLSL} // [ATMOSPHERE]
 ${CLOUD_GLSL} // [CLOUDS]
+${WEATHER_GLSL} // [WEATHER] rain ripples, wind
 ${DETAIL_GLSL}
 
 out vec4 outColor;
@@ -719,13 +792,14 @@ float terrainHeight(vec2 t) {        // bilinear heightmap, metres
 // [WATER FIX 3] Wave slopes: 3 sizes (metres) of noise, fading when < 2
 // pixels. "offset" = how far the flow has carried the pattern (metres),
 // "wind" = the old drift (still water only), "rough" = bigger waves.
+// [WEATHER] x (1 + 1.5 * uWaves): bigger waves in strong wind.
 vec2 waveSlope(vec2 p, vec2 offset, float wind, float rough, float footprint) {
   vec2 slope = vec2(0.0);
   for (int i = 0; i < 3; i++) {
     float wavelength = 9.0 / pow(2.6, float(i));
     vec2 drift = wind * uTime * vec2(0.4, 0.3) * (1.0 + float(i) * 0.6);
     float fade = 1.0 - smoothstep(0.25 * wavelength, 0.5 * wavelength, footprint);
-    slope += fade * (0.12 + 0.35 * rough) * gradientNoise((p - offset) / wavelength + drift + float(i) * 13.0).yz;
+    slope += fade * (0.12 + 0.35 * rough) * (1.0 + 1.5 * uWaves) * gradientNoise((p - offset) / wavelength + drift + float(i) * 13.0).yz;
   }
   return slope;
 }
@@ -793,6 +867,7 @@ void main() {
   // [WATER FIX 2] BEFORE: vec3(-slope.x, 1.0, -slope.y), a flat surface + waves.
   // NOW the surface's own slope is added: tilted water reflects as tilted.
   slope += grad;
+  slope += rainRipples(p, footprint) * (1.0 - rapids); // [WEATHER] raindrops (lost in white water)
   vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
 
   // --- Sunlight reaching the water ([SHADOWS] map) ---
@@ -935,6 +1010,7 @@ export class TerrainRenderer {
                         // [ATMOSPHERE]
                         'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky',
                         'uDaylight', // [DAY/NIGHT]
+                        ...WEATHER_UNIFORMS, // [WEATHER]
                         ...CLOUD_UNIFORMS]) { // [CLOUDS]
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
@@ -964,6 +1040,7 @@ export class TerrainRenderer {
     this.shadows = new TerrainShadows(gl);
     this.atmosphere = new Atmosphere(gl); // [ATMOSPHERE] sky texture + sky shader
     this.clouds = new Clouds(gl, ATMOSPHERE_GLSL); // [CLOUDS] framebuffers + cloud shaders
+    this.precipitation = new Precipitation(gl, ATMOSPHERE_GLSL); // [WEATHER] rain and snow particles
     this.terrainVersion = 0;
 
     this.erosionMap = null; // [EROSION] flow + sediment texture (uploadErosionMap)
@@ -980,6 +1057,7 @@ export class TerrainRenderer {
                         'uCameraPos', 'uSunDir', 'uFogColor', 'uFogDensity', 'uTime',
                         'uShadows', 'uShadowMap', 'uShadowScale',
                         'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky', // [ATMOSPHERE] [DAY/NIGHT]
+                        ...WEATHER_UNIFORMS, // [WEATHER]
                         ...CLOUD_UNIFORMS]) { // [CLOUDS]
       this.waterUniforms[name] = gl.getUniformLocation(this.waterProgram, name);
     }
@@ -1301,9 +1379,13 @@ export class TerrainRenderer {
            atmosphere, visibility, // [ATMOSPHERE]
            sunDir: givenSunDir, moonDir = [0, -1, 0], moonIllumination = 0, starMatrix, // [DAY/NIGHT]
            clouds, cloudCoverage, cloudBase, cloudThickness, cloudSize, cloudDensity, // [CLOUDS]
-           cloudWind, cloudResolution }) {
+           cloudWind, cloudResolution,
+           weather = CALM }) { // [WEATHER] weather.js Weather.frame()
     const gl = this.gl;
-    const fog = [0.62, 0.74, 0.86];
+    // [WEATHER] Atmosphere off: the fog greys with overcast and flashes.
+    // BEFORE: const fog = [0.62, 0.74, 0.86];
+    const fog = [0.62, 0.74, 0.86].map((c, i) =>
+      Math.min(1, c + ([0.55, 0.57, 0.6][i] - c) * weather.overcast + 0.5 * weather.flash));
 
     gl.clearColor(fog[0], fog[1], fog[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -1471,7 +1553,8 @@ export class TerrainRenderer {
     const inverseViewProjFromCamera = invert(multiply(viewProj, toCamera));
     if (atmosphere) {
       skyRebuilt = this.atmosphere.update({ sunDir, cameraHeight: cameraPos[1], visibilityKm: visibility,
-                                            moonDir, moonIllumination, light }); // [DAY/NIGHT]
+                                            moonDir, moonIllumination, light, // [DAY/NIGHT]
+                                            overcast: weather.overcast, flash: weather.flash }); // [WEATHER]
     }
 
     // [CLOUDS] Draw the scene into our own framebuffer (see clouds.js). Done
@@ -1503,6 +1586,7 @@ export class TerrainRenderer {
     gl.uniform1f(this.uniforms.uHeightScale, heightScale);
     gl.uniform3fv(this.uniforms.uSunDir, lightDir); // [SHADOWS] was normalize([0.5, 0.6, 0.3]) [DAY/NIGHT] was sunDir
     gl.uniform1f(this.uniforms.uDaylight, daylight); // [DAY/NIGHT]
+    this.setWeatherUniforms(this.uniforms, weather, time, atmosphere); // [WEATHER]
     gl.uniform3fv(this.uniforms.uFogColor, fog);
     // [WORLD SIZE] Was a fixed 0.0006 (tuned for 1024 m). Scaling it with the
     // world keeps the far edge hazy at any size. Haze with distance is also
@@ -1667,6 +1751,7 @@ export class TerrainRenderer {
       if (atmosphere) this.atmosphere.setUniforms(u, true); // [ATMOSPHERE]
       else gl.uniform1i(u.uAtmosphere, 0);
       if (this.clouds.noise) this.clouds.setUniforms(u, cloudSettings); // [CLOUDS] shadows
+      this.setWeatherUniforms(u, weather, time, atmosphere); // [WEATHER]
       gl.uniform1i(u.uHeightmap, 0);      // textures: same units as the terrain pass
       gl.uniform1i(u.uShadowMap, 3);
       gl.uniform1i(u.uShadows, shadows && this.shadows.texture ? 1 : 0);
@@ -1692,6 +1777,16 @@ export class TerrainRenderer {
 
     gl.bindVertexArray(null);
 
+    // [WEATHER] Rain/snow: one instanced draw. Clouds off: now, with the
+    // normal depth test. (Clouds on: below, after the clouds.)
+    const precipitationArgs = {
+      viewProj, cameraPos, time, weather, pixelsPerRadian,
+      cloudBase: clouds ? cloudBase : 1e9,
+      atmosphere: { enabled: atmosphere, object: this.atmosphere },
+      plainLight: [0.75, 0.78, 0.82].map((c) => c * Math.max(daylight, 0.08) + 0.5 * weather.flash),
+    };
+    if (drawMode !== 'wire' && !cloudSettings.enabled) this.precipitation.draw({ ...precipitationArgs, sceneDepth: null });
+
     // [FRUSTUM CULLING] Debug overlay: boxes and the culling frustum.
     if (showBoxes || showFrustum) {
       this.drawDebugLines(viewProj, showBoxes ? this.debugBoxes : [], showFrustum ? cullViewProj : null);
@@ -1705,6 +1800,9 @@ export class TerrainRenderer {
         atmosphere: { enabled: atmosphere, object: this.atmosphere },
         fogColor: fog, fogDensity: 1.0 / worldSize,
       });
+      // [WEATHER] Rain/snow in front of the clouds, hidden by terrain via
+      // the scene's depth texture.
+      if (drawMode !== 'wire') this.precipitation.draw({ ...precipitationArgs, sceneDepth: this.clouds.sceneDepth });
     }
 
     if (query) {
@@ -1725,7 +1823,22 @@ export class TerrainRenderer {
       skyRebuilt,      // [ATMOSPHERE] true in frames where the sky texture was rebuilt
       cloudImage: cloudSettings.enabled ? [this.clouds.cloudWidth, this.clouds.cloudHeight] : null, // [CLOUDS]
       lightIsMoon: light.useMoon, // [DAY/NIGHT]
+      particles: this.precipitation.count, // [WEATHER]
     };
+  }
+
+  // [WEATHER] The weather uniforms of the terrain or water program.
+  setWeatherUniforms(u, weather, time, atmosphere) {
+    const gl = this.gl;
+    if (!atmosphere) { // (with it on, atmosphere.setUniforms set these)
+      gl.uniform1f(u.uOvercast, 0);
+      gl.uniform1f(u.uFlash, weather.flash);
+    }
+    gl.uniform1f(u.uWetness, weather.wetness);
+    gl.uniform1f(u.uSnowCover, weather.snowCover);
+    gl.uniform1f(u.uRain, weather.snowing ? 0 : weather.precipitation);
+    gl.uniform1f(u.uWaves, weather.waves);
+    gl.uniform1f(u.uWeatherTime, time % 10000);
   }
 
   // [CHUNKS] A checkerboard of distinct debug colours, so neighbours differ.
@@ -1781,6 +1894,9 @@ export class TerrainRenderer {
 }
 
 const NO_TINT = [0, 0, 0];
+// [WEATHER] Uniforms of the terrain and water programs that weather sets.
+const WEATHER_UNIFORMS = ['uOvercast', 'uFlash', 'uWetness', 'uSnowCover', 'uRain', 'uWaves', 'uWeatherTime'];
+const CALM = { overcast: 0, precipitation: 0, snowing: false, wetness: 0, snowCover: 0, flash: 0, waves: 0, wind: 0 };
 
 // [GEOMIPMAPPING] Debug tint per detail level: red = most detailed, then
 // orange, yellow, green, cyan, blue, purple, white.

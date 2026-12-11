@@ -203,6 +203,26 @@
       </select>
     </label>
 
+    <!-- [WEATHER] presets, rain/snow, wet ground, snow cover, lightning -->
+    <h2>Weather</h2>
+    <label>Weather <kbd>X</kbd>
+      <select id="weatherPreset">
+        <option value="clear">Clear</option>
+        <option value="fair" selected>Fair</option>
+        <option value="overcast">Overcast</option>
+        <option value="rain">Rain</option>
+        <option value="storm">Thunderstorm</option>
+        <option value="snow">Snow</option>
+        <option value="fog">Fog</option>
+      </select>
+    </label>
+    <label>Change over (s) <input id="weatherChange" type="range" min="0" max="60" step="1" value="10"><output></output></label>
+    <label>Precipitation <input id="precipitation" type="range" min="0" max="1" step="0.01" value="0"><output></output></label>
+    <label class="check"><input id="snowing" type="checkbox"> Snow instead of rain</label>
+    <label class="check"><input id="lightning" type="checkbox"> Lightning</label>
+    <label>Wet ground <input id="wetness" type="range" min="0" max="1" step="0.01" value="0"><output></output></label>
+    <label>Snow cover <input id="snowCover" type="range" min="0" max="1" step="0.01" value="0"><output></output></label>
+
     <div id="status"></div>
     <div id="stats"></div>
     <div id="help">
@@ -219,7 +239,8 @@
       Water: drag Sea level; fly low over a lake towards the sun for glints.<br>
       Atmosphere: 32 km world, Sun elevation 3°, toggle K; drop Visibility for haze.<br>
       Clouds: Height 1500 m and Cloud base 1000 m, fly up through them (E); toggle U.<br>
-      Day/night: drag Time of day to 21:00 for dusk, 23:00 for moonlight and stars; Y stops the clock.
+      Day/night: drag Time of day to 21:00 for dusk, 23:00 for moonlight and stars; Y stops the clock.<br>
+      Weather: X cycles presets; Rain, wait for puddles, fly low; Snow, watch the snow line come down.
     </div>
   </div>
 

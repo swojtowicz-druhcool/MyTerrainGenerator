@@ -45,6 +45,15 @@
 //    density where the sun ray from that point crosses the middle of the
 //    cloud layer. One texture lookup per pixel.
 // =============================================================================
+//
+// =============================================================================
+// [WEATHER] What changed in this file
+// BEFORE: the march shader got the atmosphere's uniforms (sky light etc.).
+// NOW: also the two new ones, uOvercast and uFlash (atmosphere.js): its sky
+//   light (skyAmbient) greys under overcast and lights up in a lightning
+//   flash, so the clouds do too. The weather presets (weather.js) drive the
+//   cloud sliders.
+// =============================================================================
 
 export const CLOUD_NOISE_SIZE = 48;
 
@@ -379,7 +388,8 @@ export class Clouds {
     this.gl = gl;
     this.march = program(gl, FULLSCREEN_VERTEX_SHADER, CLOUD_FRAGMENT_SHADER(ATMOSPHERE_GLSL),
       ['uSceneDepth', 'uInverseViewProj', 'uCameraPos', 'uSunDir', 'uMaxDistance',
-       'uFogColor', 'uFogDensity', 'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky', ...CLOUD_UNIFORMS]);
+       'uFogColor', 'uFogDensity', 'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky', ...CLOUD_UNIFORMS,
+       'uOvercast', 'uFlash']); // [WEATHER]
     this.composite = program(gl, FULLSCREEN_VERTEX_SHADER, COMPOSITE_FRAGMENT_SHADER, ['uScene', 'uCloudImage', 'uCloudTexel']);
     this.vao = gl.createVertexArray();
     this.width = 0; this.height = 0; this.scale = 0;

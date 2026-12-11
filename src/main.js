@@ -10,7 +10,19 @@ import { erodeHeightfield } from './erosion.js'; // [EROSION]
 import { buildWater } from './water.js'; // [WATER]
 import { buildCloudNoise } from './clouds.js'; // [CLOUDS]
 import { celestial, anglesOf } from './daynight.js'; // [DAY/NIGHT]
+import { Weather, WEATHER_SLIDERS } from './weather.js'; // [WEATHER]
 
+// =============================================================================
+// [WEATHER] What changed in this file
+// BEFORE: no weather.
+// NOW: a Weather section in the panel. Picking a preset (or X to cycle)
+//   starts a TRANSITION: every frame, weather.update() returns the blended
+//   values, which are written into the sliders (so you see them move) and
+//   into params. Wet ground and snow cover build up by themselves (their
+//   sliders move; drag them to set them). weather.frame() gives the
+//   renderer this frame's weather. Everything is instant (DRAW_ONLY).
+// =============================================================================
+//
 // =============================================================================
 // [DAY/NIGHT] What changed in this file
 // BEFORE: the sun came from the two sliders (elevation, azimuth).
@@ -156,6 +168,11 @@ function readParams() {
   for (const id of ['cloudCoverage', 'cloudBase', 'cloudThickness', 'cloudSize', 'cloudDensity', 'cloudWind', 'cloudResolution']) {
     params[id] = parseFloat($(id).value);
   }
+  // [WEATHER]
+  params.precipitation = parseFloat($('precipitation').value);
+  params.snowing = $('snowing').checked;
+  params.lightning = $('lightning').checked;
+  params.weatherChange = parseFloat($('weatherChange').value);
   // [EROSION]
   params.erosion = $('erosion').checked;
   params.erosionDensity = parseFloat($('erosionDensity').value);
@@ -342,7 +359,28 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'atmosphere', 'visibility', // [ATMOSPHERE]
                            'clouds', 'cloudCoverage', 'cloudBase', 'cloudThickness', 'cloudSize', // [CLOUDS]
                            'cloudDensity', 'cloudWind', 'cloudResolution',
-                           'clock', 'timeOfDay', 'dayLength', 'latitude', 'dayOfYear', 'moonPhase']); // [DAY/NIGHT]
+                           'clock', 'timeOfDay', 'dayLength', 'latitude', 'dayOfYear', 'moonPhase', // [DAY/NIGHT]
+                           'weatherPreset', 'weatherChange', 'precipitation', 'snowing', 'lightning', // [WEATHER]
+                           'wetness', 'snowCover']);
+
+// [WEATHER] The weather. A preset starts a transition from the current values.
+const weather = new Weather();
+function currentWeather() {
+  const w = { snowing: params.snowing, lightning: params.lightning };
+  for (const id of WEATHER_SLIDERS) w[id] = params[id];
+  return w;
+}
+$('weatherPreset').addEventListener('change', () => {
+  weather.startTransition(currentWeather(), $('weatherPreset').value, params.weatherChange);
+});
+// Dragging these sets the accumulated values directly.
+$('wetness').addEventListener('input', () => { weather.wetness = parseFloat($('wetness').value); });
+$('snowCover').addEventListener('input', () => { weather.snowCover = parseFloat($('snowCover').value); });
+// Show a value on a slider without triggering anything.
+function showValue(id, v) {
+  $(id).value = v;
+  $(id).nextElementSibling.textContent = $(id).value;
+}
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {
@@ -380,6 +418,12 @@ window.addEventListener('keydown', (e) => {
                    KeyK: 'atmosphere',                                               // [ATMOSPHERE] K
                    KeyU: 'clouds',                                                   // [CLOUDS] U
                    KeyY: 'clock' }[e.code];                                          // [DAY/NIGHT] Y
+  // [WEATHER] X: next weather preset.
+  if (e.code === 'KeyX') {
+    const select = $('weatherPreset');
+    select.selectedIndex = (select.selectedIndex + 1) % select.options.length;
+    select.dispatchEvent(new Event('change'));
+  }
   if (toggle) {
     $(toggle).checked = !$(toggle).checked;
     if (toggle === 'erosion' || toggle === 'water') regenerate(); // [EROSION] [WATER] change the terrain itself
@@ -447,6 +491,18 @@ function frame(now) {
     $('sunAzimuth').nextElementSibling.textContent = azimuth.toFixed(0);
   }
 
+  // [WEATHER] Transitions, wet ground, snow cover, lightning.
+  const blended = weather.update(dt, now / 1000, params);
+  if (blended) {
+    for (const id of WEATHER_SLIDERS) showValue(id, blended[id]);
+    $('snowing').checked = blended.snowing;
+    $('lightning').checked = blended.lightning;
+    readParams();
+    Object.assign(params, blended); // exact values (sliders round to their steps)
+  }
+  if (Math.abs(weather.wetness - parseFloat($('wetness').value)) > 0.005) showValue('wetness', weather.wetness);
+  if (Math.abs(weather.snowCover - parseFloat($('snowCover').value)) > 0.005) showValue('snowCover', weather.snowCover);
+
   const r = renderer.render({
     viewProj,
     cullViewProj: frozenCullViewProj || viewProj,
@@ -505,6 +561,7 @@ function frame(now) {
     cloudDensity: params.cloudDensity,
     cloudWind: params.cloudWind,
     cloudResolution: params.cloudResolution,
+    weather: weather.frame(params), // [WEATHER]
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
   selectMs = selectMs * 0.9 + r.selectMs * 0.1;
@@ -536,6 +593,8 @@ function frame(now) {
     (params.atmosphere ? `sky texture 128×64, rebuilt ${skyRebuilds}×\n` : '') + // [ATMOSPHERE]
     (r.cloudImage ? `clouds     ${r.cloudImage[0]}×${r.cloudImage[1]} image\n` : '') + // [CLOUDS]
     (params.clock ? `light      ${r.lightIsMoon ? 'moon' : 'sun'}\n` : '') + // [DAY/NIGHT]
+    (r.particles ? `${params.snowing ? 'snowflakes' : 'raindrops '} ${r.particles.toLocaleString()} (1 draw call)\n` : '') + // [WEATHER]
+    `ground     ${(100 * weather.wetness).toFixed(0)}% wet, ${(100 * weather.snowCover).toFixed(0)}% snow\n` +
     genStats;
   requestAnimationFrame(frame);
 }
@@ -545,4 +604,4 @@ requestAnimationFrame(frame);
 
 // Handy for experiments in the browser console, e.g.
 //   terrain.camera.position = [0, 150, 0]
-window.terrain = { camera, renderer, params, heightAboveGround };
+window.terrain = { camera, renderer, params, heightAboveGround, weather }; // [WEATHER] weather
