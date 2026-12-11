@@ -47,6 +47,19 @@
 //   Height scale is a uniform, so changing it is instant.
 // =============================================================================
 //
+// =============================================================================
+// [NORMAL MAP] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: the vertex shader computed a normal per vertex; the fragment shader
+//   used the blend of the triangle's 3 normals. With LOD, far triangles span
+//   dozens of texels, so their lighting lost all that detail.
+// NOW: a second texture holds the slope of EVERY texel (normalmap.js), with
+//   mipmaps. The FRAGMENT shader samples it at the pixel's position and turns
+//   it into a normal: lighting is per pixel, whatever the triangle size.
+//   The vertex shader skips its 4-8 normal fetches when the map is on.
+//   "Normal map" in the panel switches back to vertex normals to compare.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -90,6 +103,7 @@ uniform int uGridSize;            // heightmap width/height in texels
 uniform float uCellSize;          // metres between texels
 uniform float uHalfWorld;         // half the world size, to centre it
 uniform float uHeightScale;       // metres for height 1.0
+uniform bool uUseNormalMap;       // [NORMAL MAP] on: the fragment shader does normals
 
 out vec3 vWorldPos;
 out vec3 vNormal;
@@ -126,7 +140,9 @@ void main() {
   ivec2 grid = ivec2(aGridPos);
   ivec2 g = uChunkOrigin + grid * uNodeStep;
   vec3 pos = positionAt(g);
-  vec3 normal = normalAt(g);
+  // [NORMAL MAP] Vertex normals cost 4 texture reads (8 while morphing). With
+  // the normal map on, the fragment shader doesn't use them: skip.
+  vec3 normal = uUseNormalMap ? vec3(0.0, 1.0, 0.0) : normalAt(g);
 
   // ===========================================================================
   // [CDLOD] Geomorphing.
@@ -154,7 +170,7 @@ void main() {
     ivec2 odd = grid & 1;                       // 1 where the coordinate is odd
     ivec2 target = g - odd * uNodeStep;         // even neighbour (same g if even)
     pos = mix(pos, positionAt(target), k);
-    normal = normalize(mix(normal, normalAt(target), k));
+    if (!uUseNormalMap) normal = normalize(mix(normal, normalAt(target), k)); // [NORMAL MAP]
   }
 
   vMorph = k;
@@ -179,6 +195,11 @@ uniform float uFogDensity;
 uniform bool uWireframe;
 uniform vec3 uChunkTint;   // [CHUNKS] debug: a colour per chunk (0,0,0 = off)
 uniform vec3 uTintNext;    // [CDLOD] next level's colour: tint blends towards it while morphing
+// [NORMAL MAP]
+uniform bool uUseNormalMap;
+uniform sampler2D uNormalMap; // RG16F: slope (x, z) per texel, with mipmaps
+uniform float uCellSize;      // metres between texels  (same uniforms as the
+uniform float uHalfWorld;     // half the world size     vertex shader uses)
 
 out vec4 outColor;
 
@@ -190,6 +211,23 @@ void main() {
 
   // Interpolation between vertices makes normals slightly shorter: re-normalise.
   vec3 n = normalize(vNormal);
+
+  // ===========================================================================
+  // [NORMAL MAP] BEFORE: n came from the vertices (above), always.
+  // NOW: look up the slope at THIS pixel's position on the map.
+  //   1. world x/z -> texel coordinates (texel i sits at i * cellSize - half)
+  //   2. texel -> texture coordinates 0..1 (+0.5: texel centres)
+  //   3. texture() filters between texels and picks the right mip level
+  //   4. slope -> normal, same formula as the vertex shader's normalAt():
+  //      normal = (hLeft - hRight, 2 * cell, hDown - hUp), with
+  //      hRight - hLeft = 2 * slope.x * heightScale  ->  divided by 2.
+  // ===========================================================================
+  if (uUseNormalMap) {
+    vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
+    vec2 uv = (texel + 0.5) / vec2(textureSize(uNormalMap, 0));
+    vec2 slope = texture(uNormalMap, uv).rg;
+    n = normalize(vec3(-slope.x * uHeightScale, uCellSize, -slope.y * uHeightScale));
+  }
 
   // --- Colour by height and slope ---
   float h = vWorldPos.y / max(uHeightScale, 0.0001);  // 0..1
@@ -278,7 +316,9 @@ export class TerrainRenderer {
                         // [GPU HEIGHTMAP]
                         'uHeightmap', 'uChunkOrigin', 'uGridSize', 'uCellSize', 'uHalfWorld',
                         // [CDLOD]
-                        'uNodeStep', 'uMorphRange', 'uLodCameraPos', 'uTintNext']) {
+                        'uNodeStep', 'uMorphRange', 'uLodCameraPos', 'uTintNext',
+                        // [NORMAL MAP]
+                        'uUseNormalMap', 'uNormalMap']) {
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
 
@@ -293,6 +333,12 @@ export class TerrainRenderer {
     // the heightmap texture, and ONE VAO + vertex buffer holding the grid
     // that all chunks share. (Replaces the per-chunk VAOs from [CHUNKS].)
     this.heightmap = gl.createTexture();
+
+    // [NORMAL MAP] The slope texture (recreated by uploadNormalMap), and
+    // anisotropic filtering if the GPU has it: keeps the normal map sharp on
+    // terrain seen at a grazing angle, which is most terrain.
+    this.normalMap = null;
+    this.anisotropyExt = gl.getExtension('EXT_texture_filter_anisotropic');
 
     // [CDLOD] The patch's index buffers (triangles + wireframe lines).
     this.cdlodTriBuffer = gl.createBuffer();
@@ -419,6 +465,40 @@ export class TerrainRenderer {
     this.checkOutOfMemory();
   }
 
+  // ===========================================================================
+  // [NORMAL MAP] Upload the slope map and its mipmaps (from normalmap.js).
+  // RG16F = 2 channels (slope x, slope z), 16-bit floats each: 4 bytes per
+  // texel, precise for tiny and huge slopes alike, and (unlike R32F) the GPU
+  // can FILTER it, i.e. blend between texels and between mip levels.
+  // We hand WebGL 32-bit floats and it converts them to 16-bit.
+  // ===========================================================================
+  uploadNormalMap(levels) {
+    const gl = this.gl;
+    if (this.normalMap) gl.deleteTexture(this.normalMap);
+    this.normalMap = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.normalMap);
+
+    // texStorage2D allocates every mip level at once; then we fill each.
+    const size = levels[0].size;
+    gl.texStorage2D(gl.TEXTURE_2D, levels.length, gl.RG16F, size, size);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    levels.forEach((level, m) => {
+      gl.texSubImage2D(gl.TEXTURE_2D, m, 0, 0, level.size, level.size, gl.RG, gl.FLOAT, level.data);
+    });
+
+    // LINEAR_MIPMAP_LINEAR ("trilinear"): blend the 4 nearest texels in the
+    // 2 nearest mip levels. Far away = smaller mip = no shimmering.
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (this.anisotropyExt) {
+      const max = gl.getParameter(this.anisotropyExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+      gl.texParameterf(gl.TEXTURE_2D, this.anisotropyExt.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, max));
+    }
+    this.checkOutOfMemory();
+  }
+
   deleteChunks() {
     // [GPU HEIGHTMAP] BEFORE: deleted every chunk's VAO and vertex buffer.
     // NOW: chunks own no GPU objects; the texture and grid buffer are reused.
@@ -473,7 +553,8 @@ export class TerrainRenderer {
   render({ viewProj, cullViewProj, cameraPos, heightScale, worldSize, drawMode,
            culling, tintMode, showBoxes, showFrustum,
            lod, lodCameraPos, pixelsPerRadian, maxPixelError, stitch,
-           lodMode, lodDistance, morph, lodCameraHeight }) {
+           lodMode, lodDistance, morph, lodCameraHeight,
+           normalMap }) { // [NORMAL MAP] false = per-vertex normals, like before
     const gl = this.gl;
     const fog = [0.62, 0.74, 0.86];
 
@@ -599,6 +680,14 @@ export class TerrainRenderer {
     gl.uniform1i(this.uniforms.uGridSize, this.gridSize);
     gl.uniform1f(this.uniforms.uCellSize, this.cellSize);
     gl.uniform1f(this.uniforms.uHalfWorld, this.halfWorld);
+
+    // [NORMAL MAP] The slope map on texture unit 1 (the heightmap is on 0).
+    const useNormalMap = normalMap && !!this.normalMap;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.normalMap);
+    gl.uniform1i(this.uniforms.uNormalMap, 1);
+    gl.uniform1i(this.uniforms.uUseNormalMap, useNormalMap ? 1 : 0);
+    gl.activeTexture(gl.TEXTURE0);
 
     // [GPU HEIGHTMAP] BEFORE: each chunk bound its own VAO inside the loop.
     // NOW: every chunk uses the same grid, so bind it once for all of them.

@@ -27,6 +27,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 4 | `src/frustum.js` | Frustum planes from the camera matrix, box-vs-frustum test |
 | 4b | `src/lod.js` | GeoMipMapping: index buffers per detail level, crack stitching, per-frame level choice |
 | 4c | `src/cdlod.js` | CDLOD: quadtree bounds, the patch mesh, distance ranges, node selection |
+| 4d | `src/normalmap.js` | Normal map: the slope at every texel, plus its mipmaps |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -71,6 +72,43 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 5 (done): normal map
+
+Every change is tagged **`[NORMAL MAP]`**. The new file `src/normalmap.js` opens
+with an explanation.
+
+The problem: lighting came from the vertex normals. Far away, LOD draws a coarse
+mesh, so the lighting became coarse too, and it *changed* as nodes morphed.
+Shape detail far away is barely visible, but shading detail is.
+
+The fix: **separate shape from shading.** The mesh still uses LOD, but every
+pixel looks up the full-resolution surface direction in a texture.
+
+| Where | What changed |
+|-------|--------------|
+| `src/normalmap.js` | **New.** `buildSlopeMap`: the slope (height difference to the neighbours) at every texel, then mip levels by averaging 2×2 blocks |
+| `src/renderer.js` | `uploadNormalMap`: an `RG16F` texture with mipmaps and trilinear + anisotropic filtering. **Fragment shader:** builds the normal from the sampled slope. **Vertex shader:** skips its 4 normal fetches when the map is on |
+| `src/main.js`, `index.html` | Lighting section, **Normal map** toggle (N), "normal map" build time and its memory in the stats; rebuilt only when the heightfield changes |
+
+Design choices worth knowing:
+
+* **Slopes, not normals.** A normal depends on the Height slider; a slope in
+  0..1 units doesn't, so the shader scales it and the slider stays instant.
+  Averaging slopes for mipmaps is also more correct than averaging normals.
+* **Mipmaps** (each level half the size): a far-away pixel covers many texels,
+  so it reads a pre-averaged level. Without them, distant lighting shimmers.
+  We build them on the CPU because the GPU can't auto-generate mipmaps for this
+  texture format in WebGL2.
+* Memory: 4 bytes per texel, +1/3 for mipmaps (~89 MB at 4097²).
+
+Things to try:
+
+* **Solid + wireframe**, fly high, toggle **N**: big triangles, full-detail lighting.
+* Turn **Geomorphing off (M)** with the normal map on: geometry still pops, but
+  the lighting doesn't, so popping is much harder to notice.
+* Lower the grid size and raise the world size: the normal map can only be as
+  detailed as the heightfield. (Next step for that: detail noise in the shader.)
 
 ## Step 4 (done): CDLOD
 
@@ -203,7 +241,9 @@ Recommended order:
 4. ✅ **Quadtree LOD → CDLOD** (Strugar, 2009). A quadtree picks node sizes by
    distance, and **geomorphing** in the vertex shader blends between levels so
    nothing pops. It's roughly the modern standard for heightfields, and it combines 1–3.
-5. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+5. ✅ **Normal map**. Per-pixel lighting from a texture, so distant terrain
+   stays detailed even on coarse LOD geometry.
+6. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't

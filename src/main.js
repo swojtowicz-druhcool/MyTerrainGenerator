@@ -4,6 +4,7 @@ import { generateHeightfield } from './heightfield.js';
 import { buildChunkedTerrain } from './mesh.js'; // [CHUNKS] was buildTerrainMesh
 import { TerrainRenderer } from './renderer.js';
 import { FlyCamera } from './camera.js';
+import { buildSlopeMap } from './normalmap.js'; // [NORMAL MAP]
 
 
 // Above this grid size a rebuild takes seconds, so sliders only rebuild when
@@ -44,6 +45,10 @@ let frozenCullViewProj = null;
 // The heightfield only depends on the noise settings. Changing height scale
 // or [CHUNKS] chunk size only needs the mesh rebuilt, so we keep the last one.
 let cachedHeightfield = null, cachedKey = '';
+// [NORMAL MAP] The slope map depends only on the heightfield (not on the
+// Height slider: slopes are stored in 0..1 units and scaled in the shader),
+// so we only rebuild and re-upload it when the heightfield changes.
+let slopeMapKey = '', slopeMapMs = 0, slopeMapBytes = 0;
 
 function readParams() {
   params.size = parseInt($('size').value, 10);
@@ -69,6 +74,7 @@ function readParams() {
   params.lodMode = $('lodMode').value;
   params.lodDistance = parseFloat($('lodDistance').value);
   params.morph = $('morph').checked;
+  params.normalMap = $('normalMap').checked; // [NORMAL MAP]
   // Grey out the controls that don't apply to the current LOD mode.
   for (const el of document.querySelectorAll('[data-mode]')) {
     el.classList.toggle('inactive', el.dataset.mode !== params.lodMode);
@@ -108,6 +114,16 @@ async function regenerate() {
     const terrain = buildChunkedTerrain(cachedHeightfield, params.worldSize, params.chunkQuads);
     const t2 = performance.now();
     renderer.uploadTerrain(terrain, cachedHeightfield); // [GPU HEIGHTMAP] + the heights, as a texture
+
+    // [NORMAL MAP] Slopes + mipmaps on the CPU, then upload as a texture.
+    if (slopeMapKey !== cachedKey) {
+      const s0 = performance.now();
+      const levels = buildSlopeMap(cachedHeightfield);
+      slopeMapMs = performance.now() - s0;
+      renderer.uploadNormalMap(levels);
+      slopeMapBytes = levels.reduce((sum, l) => sum + l.size * l.size * 4, 0); // RG16F = 4 bytes
+      slopeMapKey = cachedKey;
+    }
     renderer.gl.finish(); // wait for the GPU so the upload time is honest
     const t3 = performance.now();
 
@@ -117,7 +133,8 @@ async function regenerate() {
     // [GPU HEIGHTMAP] BEFORE: chunks * n*n vertices * 24 bytes.
     // NOW: 4 bytes per height texel + one tiny shared grid.
     const gpuBytes = params.size * params.size * 4 + terrain.gridCoords.byteLength +
-                     terrain.triangleIndices.byteLength + terrain.lineIndices.byteLength;
+                     terrain.triangleIndices.byteLength + terrain.lineIndices.byteLength +
+                     slopeMapBytes; // [NORMAL MAP] 4 bytes per texel, +1/3 for mipmaps
     genStats =
       `vertices   ${terrain.vertexCount.toLocaleString()}\n` +
       `triangles  ${terrain.triangleCount.toLocaleString()}\n` +
@@ -125,12 +142,14 @@ async function regenerate() {
       `grid step  ${(params.worldSize / (params.size - 1)).toFixed(1)} m\n` + // [WORLD SIZE]
       `noise      ${(t1 - t0).toFixed(0)} ms${t1 - t0 < 1 ? ' (cached)' : ''}\n` +
       `mesh       ${(t2 - t1).toFixed(0)} ms\n` +
+      `normal map ${slopeMapMs.toFixed(0)} ms${t1 - t0 < 1 ? ' (cached)' : ''}\n` + // [NORMAL MAP]
       `upload     ${(t3 - t2).toFixed(0)} ms`;
     statusEl.textContent = '';
     lastGoodSize = params.size;
   } catch (e) {
     statusEl.textContent = e.message + ' Try a smaller size.';
     cachedHeightfield = null; cachedKey = ''; // don't keep a heightfield the GPU refused
+    slopeMapKey = '';
     // The previous terrain is still on screen: put the size back to match it.
     if (lastGoodSize) $('size').value = lastGoodSize;
     console.error(e);
@@ -144,7 +163,8 @@ async function regenerate() {
 const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMode',
                            'lod', 'maxPixelError', 'stitch', // [GEOMIPMAPPING]
                            'heightScale',                     // [GPU HEIGHTMAP] instant now
-                           'lodMode', 'lodDistance', 'morph']); // [CDLOD]
+                           'lodMode', 'lodDistance', 'morph', // [CDLOD]
+                           'normalMap']);                     // [NORMAL MAP]
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {
@@ -169,7 +189,8 @@ $('randomSeed').addEventListener('click', () => {
 window.addEventListener('keydown', (e) => {
   if (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') return;
   const toggle = { KeyF: 'freeze', KeyB: 'showBoxes', KeyL: 'lod', KeyC: 'stitch', // [GEOMIPMAPPING] L, C
-                   KeyM: 'morph' }[e.code];                                          // [CDLOD] M
+                   KeyM: 'morph',                                                    // [CDLOD] M
+                   KeyN: 'normalMap' }[e.code];                                      // [NORMAL MAP] N
   if (toggle) { $(toggle).checked = !$(toggle).checked; readParams(); }
 });
 
@@ -237,6 +258,7 @@ function frame(now) {
     lodDistance: params.lodDistance,
     lodCameraHeight: heightAboveGround(frozenCameraPos || camera.position),
     morph: params.morph,
+    normalMap: params.normalMap, // [NORMAL MAP]
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
   selectMs = selectMs * 0.9 + r.selectMs * 0.1;

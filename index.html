@@ -34,7 +34,7 @@
   <canvas id="gl"></canvas>
 
   <div id="panel">
-    <h1>Heightfield terrain: CDLOD</h1>
+    <h1>Heightfield terrain: CDLOD + normal map</h1>
 
     <label>Grid size
       <select id="size">
@@ -120,6 +120,10 @@
       <label class="check"><input id="stitch" type="checkbox" checked> Fix cracks (stitching) <kbd>C</kbd></label>
     </div>
 
+    <!-- [NORMAL MAP] per-pixel lighting from a slope texture -->
+    <h2>Lighting</h2>
+    <label class="check"><input id="normalMap" type="checkbox" checked> Normal map <kbd>N</kbd></label>
+
     <div id="status"></div>
     <div id="stats"></div>
     <div id="help">
@@ -127,7 +131,8 @@
       fps is capped by vsync; <b>gpu frame</b> is the real cost.<br>
       Try: show boxes, freeze, then fly out (S, E) to see what was culled.<br>
       LOD: tint by LOD level + wireframe, freeze, fly out to see the rings.<br>
-      CDLOD: turn off morphing (M) and fly slowly to see popping return.
+      CDLOD: turn off morphing (M) and fly slowly to see popping return.<br>
+      Normal map: wireframe + fly high, toggle N: coarse triangles, full-detail lighting.
     </div>
   </div>
 
