@@ -269,7 +269,7 @@ export class TerrainRenderer {
   // cullViewProj: the camera whose frustum decides what's visible. Normally
   //               the same; different when "freeze culling" is on.
   // Returns stats about what was drawn.
-  render({ viewProj, cullViewProj, cameraPos, heightScale, drawMode,
+  render({ viewProj, cullViewProj, cameraPos, heightScale, worldSize, drawMode,
            culling, tintChunks, showBoxes, showFrustum }) {
     const gl = this.gl;
     const fog = [0.62, 0.74, 0.86];
@@ -303,7 +303,10 @@ export class TerrainRenderer {
     gl.uniform1f(this.uniforms.uHeightScale, heightScale);
     gl.uniform3fv(this.uniforms.uSunDir, normalize([0.5, 0.6, 0.3]));
     gl.uniform3fv(this.uniforms.uFogColor, fog);
-    gl.uniform1f(this.uniforms.uFogDensity, 0.0006);
+    // [WORLD SIZE] Was a fixed 0.0006 (tuned for 1024 m). Scaling it with the
+    // world keeps the far edge hazy at any size. Haze with distance is also
+    // what makes big landscapes READ as big ("aerial perspective").
+    gl.uniform1f(this.uniforms.uFogDensity, 1.0 / worldSize);
 
     let drawCalls = 0;
 

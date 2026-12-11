@@ -5,7 +5,6 @@ import { buildChunkedTerrain } from './mesh.js'; // [CHUNKS] was buildTerrainMes
 import { TerrainRenderer } from './renderer.js';
 import { FlyCamera } from './camera.js';
 
-const WORLD_SIZE = 1024; // the terrain is always 1024 x 1024 world units wide
 
 // Above this grid size a rebuild takes seconds, so sliders only rebuild when
 // you let go of them instead of on every tick of the drag.
@@ -34,6 +33,7 @@ let cachedHeightfield = null, cachedKey = '';
 
 function readParams() {
   params.size = parseInt($('size').value, 10);
+  params.worldSize = parseInt($('worldSize').value, 10); // [WORLD SIZE] was the WORLD_SIZE constant (1024)
   params.seed = parseInt($('seed').value, 10) || 0;
   params.frequency = parseFloat($('frequency').value);
   params.octaves = parseInt($('octaves').value, 10);
@@ -68,7 +68,7 @@ async function regenerate() {
 
   try {
     const t0 = performance.now();
-    const key = [params.size, params.seed, params.frequency, params.octaves,
+    const key = [params.size, params.worldSize, params.seed, params.frequency, params.octaves,
                  params.persistence, params.lacunarity, params.exponent].join();
     if (key !== cachedKey) {
       cachedHeightfield = null; // let the old one be freed first
@@ -77,11 +77,13 @@ async function regenerate() {
     }
     const t1 = performance.now();
     // [CHUNKS] Build chunks instead of one big mesh.
-    const terrain = buildChunkedTerrain(cachedHeightfield, WORLD_SIZE, params.heightScale, params.chunkQuads);
+    const terrain = buildChunkedTerrain(cachedHeightfield, params.worldSize, params.heightScale, params.chunkQuads);
     const t2 = performance.now();
     renderer.uploadTerrain(terrain);
     renderer.gl.finish(); // wait for the GPU so the upload time is honest
     const t3 = performance.now();
+
+    camera.setWorldSize(params.worldSize); // [WORLD SIZE]
 
     const n = terrain.chunkQuads + 1;
     const gpuBytes = terrain.chunks.length * n * n * 6 * 4 + terrain.triangleIndices.byteLength;
@@ -89,6 +91,7 @@ async function regenerate() {
       `vertices   ${terrain.vertexCount.toLocaleString()}\n` +
       `triangles  ${terrain.triangleCount.toLocaleString()}\n` +
       `gpu memory ${mb(gpuBytes)}\n` +
+      `grid step  ${(params.worldSize / (params.size - 1)).toFixed(1)} m\n` + // [WORLD SIZE]
       `noise      ${(t1 - t0).toFixed(0)} ms${t1 - t0 < 1 ? ' (cached)' : ''}\n` +
       `mesh       ${(t2 - t1).toFixed(0)} ms\n` +
       `upload     ${(t3 - t2).toFixed(0)} ms`;
@@ -158,6 +161,7 @@ function frame(now) {
     cullViewProj: frozenCullViewProj || viewProj,
     cameraPos: camera.position,
     heightScale: params.heightScale,
+    worldSize: camera.worldSize, // [WORLD SIZE] for fog
     drawMode: params.drawMode,
     culling: params.culling,
     tintChunks: params.tintChunks,
@@ -172,6 +176,7 @@ function frame(now) {
     : 'n/a in this browser';
   statsEl.textContent =
     `fps        ${fps.toFixed(0)}\n` +
+    `speed      ${(camera.speed * camera.speedMultiplier * 3.6).toFixed(0)} km/h (wheel)\n` +
     `gpu frame  ${gpu}\n` +
     `cpu frame  ${cpuMs.toFixed(2)} ms\n` +
     // [CHUNKS] + [FRUSTUM CULLING] stats

@@ -70,6 +70,24 @@ Things to try:
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
 
+## World size
+
+Every change is tagged **`[WORLD SIZE]`**. Units are metres. The world size
+dropdown goes from 1 km to 64 km. What had to change so big worlds look big,
+not just stretched:
+
+* **Hills / km** (was "Frequency" across the whole terrain): a bigger world
+  now gets *more* hills, not wider ones.
+* **Noise without a 256-entry table** (`noise.js`): classic Perlin repeats
+  every 256 cells, which would visibly tile on big worlds. A hash replaces it.
+* **Fog, far/near planes and fly speed** scale with the world. Mouse wheel
+  changes speed.
+
+Settings for a big mountain range: 16 km, grid 2049 or 4097, hills/km 0.3,
+octaves 9, exponent 2, height 2500 m. Watch the `grid step` stat: at 64 km even
+4097² is a 16 m grid. Keeping close-up detail on huge worlds without
+billions of triangles is exactly the problem LOD solves.
+
 ## Roadmap: optimization steps
 
 The original version was intentionally **brute force**: one giant mesh, every triangle

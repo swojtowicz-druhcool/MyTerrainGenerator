@@ -46,13 +46,25 @@
         <option value="4097">4097 × 4097 (33M tris, ~800 MB)</option>
       </select><span></span>
     </label>
+    <!-- [WORLD SIZE] -->
+    <label>World size
+      <select id="worldSize">
+        <option value="1024" selected>1 km</option>
+        <option value="2048">2 km</option>
+        <option value="4096">4 km</option>
+        <option value="8192">8 km</option>
+        <option value="16384">16 km</option>
+        <option value="32768">32 km</option>
+        <option value="65536">64 km</option>
+      </select><span></span>
+    </label>
     <label>Seed <input id="seed" type="number" value="1337"><span></span></label>
-    <label>Frequency <input id="frequency" type="range" min="0.5" max="12" step="0.1" value="3"><output></output></label>
+    <label>Hills / km <input id="frequency" type="range" min="0.05" max="12" step="0.05" value="3"><output></output></label>
     <label>Octaves <input id="octaves" type="range" min="1" max="10" step="1" value="6"><output></output></label>
     <label>Persistence <input id="persistence" type="range" min="0.2" max="0.8" step="0.01" value="0.5"><output></output></label>
     <label>Lacunarity <input id="lacunarity" type="range" min="1.5" max="3" step="0.05" value="2"><output></output></label>
     <label>Exponent <input id="exponent" type="range" min="0.5" max="4" step="0.05" value="1.6"><output></output></label>
-    <label>Height <input id="heightScale" type="range" min="0" max="600" step="5" value="220"><output></output></label>
+    <label>Height (m) <input id="heightScale" type="range" min="0" max="4000" step="10" value="220"><output></output></label>
     <label>Draw mode
       <select id="drawMode">
         <option value="solid">Solid</option>
@@ -80,7 +92,7 @@
     <div id="status"></div>
     <div id="stats"></div>
     <div id="help">
-      Drag: look around · WASD: move · Q/E: down/up · Shift: fast<br>
+      Drag: look around · WASD: move · Q/E: down/up · Shift: fast · Wheel: speed<br>
       fps is capped by vsync; <b>gpu frame</b> is the real cost.<br>
       Try: show boxes, freeze, then fly out (S, E) to see what was culled.
     </div>
