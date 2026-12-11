@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>My Terrain Generator</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font: 13px system-ui, sans-serif; color: #eee; }
+    canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    #panel {
+      position: absolute; top: 10px; left: 10px; width: 270px;
+      background: rgba(20, 22, 28, 0.85); border-radius: 8px; padding: 10px 12px;
+    }
+    #panel h1 { font-size: 14px; margin: 0 0 8px; }
+    #panel label { display: grid; grid-template-columns: 82px 1fr 34px; align-items: center; gap: 6px; margin: 4px 0; }
+    #panel label input[type=range] { width: 100%; min-width: 0; }
+    #panel label output { text-align: right; font-variant-numeric: tabular-nums; }
+    #panel select, #panel input[type=number] { width: 100%; box-sizing: border-box; }
+    #panel button { width: 100%; margin-top: 8px; padding: 5px; }
+    #stats { margin-top: 8px; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre; color: #9fd; }
+    #help { margin-top: 8px; color: #aaa; font-size: 12px; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <canvas id="gl"></canvas>
+
+  <div id="panel">
+    <h1>Heightfield terrain (brute force)</h1>
+
+    <label>Grid size
+      <select id="size">
+        <option value="65">65 × 65</option>
+        <option value="129">129 × 129</option>
+        <option value="257" selected>257 × 257</option>
+        <option value="513">513 × 513</option>
+        <option value="1025">1025 × 1025</option>
+      </select><span></span>
+    </label>
+    <label>Seed <input id="seed" type="number" value="1337"><span></span></label>
+    <label>Frequency <input id="frequency" type="range" min="0.5" max="12" step="0.1" value="3"><output></output></label>
+    <label>Octaves <input id="octaves" type="range" min="1" max="10" step="1" value="6"><output></output></label>
+    <label>Persistence <input id="persistence" type="range" min="0.2" max="0.8" step="0.01" value="0.5"><output></output></label>
+    <label>Lacunarity <input id="lacunarity" type="range" min="1.5" max="3" step="0.05" value="2"><output></output></label>
+    <label>Exponent <input id="exponent" type="range" min="0.5" max="4" step="0.05" value="1.6"><output></output></label>
+    <label>Height <input id="heightScale" type="range" min="0" max="600" step="5" value="220"><output></output></label>
+    <label>Draw mode
+      <select id="drawMode">
+        <option value="solid">Solid</option>
+        <option value="both">Solid + wireframe</option>
+        <option value="wire">Wireframe</option>
+      </select><span></span>
+    </label>
+    <button id="randomSeed">Random seed</button>
+
+    <div id="stats"></div>
+    <div id="help">
+      Drag: look around · WASD: move · Q/E: down/up · Shift: fast
+    </div>
+  </div>
+
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>
