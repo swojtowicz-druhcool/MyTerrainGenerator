@@ -21,6 +21,8 @@
     #panel select, #panel input[type=number] { width: 100%; box-sizing: border-box; }
     #panel button { width: 100%; margin-top: 8px; padding: 5px; }
     #stats { margin-top: 8px; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre; color: #9fd; }
+    #status { margin-top: 8px; color: #fc6; }
+    #status:empty { display: none; }
     #help { margin-top: 8px; color: #aaa; font-size: 12px; line-height: 1.4; }
   </style>
 </head>
@@ -37,6 +39,8 @@
         <option value="257" selected>257 × 257</option>
         <option value="513">513 × 513</option>
         <option value="1025">1025 × 1025</option>
+        <option value="2049">2049 × 2049 (8M tris, ~200 MB)</option>
+        <option value="4097">4097 × 4097 (33M tris, ~800 MB)</option>
       </select><span></span>
     </label>
     <label>Seed <input id="seed" type="number" value="1337"><span></span></label>
@@ -55,9 +59,11 @@
     </label>
     <button id="randomSeed">Random seed</button>
 
+    <div id="status"></div>
     <div id="stats"></div>
     <div id="help">
-      Drag: look around · WASD: move · Q/E: down/up · Shift: fast
+      Drag: look around · WASD: move · Q/E: down/up · Shift: fast<br>
+      fps is capped by vsync; <b>gpu frame</b> is the real cost.
     </div>
   </div>
 

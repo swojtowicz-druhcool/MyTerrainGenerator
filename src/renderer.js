@@ -130,28 +130,60 @@ export class TerrainRenderer {
     this.triangleIndexCount = 0;
     this.lineIndexCount = 0;
 
+    // GPU timer. With vsync on, fps is capped at the monitor's refresh rate
+    // (60/75/144...), so it can't tell you how much headroom is left. A timer
+    // query measures how long the GPU actually spent drawing. Not every
+    // browser/GPU exposes it, so it's optional.
+    this.timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    this.pendingQueries = [];
+    this.gpuMs = null;
+
     gl.enable(gl.DEPTH_TEST);   // nearer triangles hide farther ones
     gl.enable(gl.CULL_FACE);    // skip triangles facing away from us
     gl.cullFace(gl.BACK);
   }
 
   // Upload a mesh from mesh.js to the GPU. Called whenever the terrain changes.
+  // Throws if the GPU ran out of memory.
   uploadMesh(mesh) {
     const gl = this.gl;
+    gl.bindVertexArray(null);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vertexBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, mesh.vertexData, gl.STATIC_DRAW);
 
-    // The line buffer is bound to the VAO only while we draw lines (see render),
-    // so here we upload it through the plain binding point.
-    gl.bindVertexArray(null);
+    // The ELEMENT_ARRAY_BUFFER binding is part of the VAO's state. We swap
+    // between the triangle and line index buffers while drawing (see render),
+    // so here we upload through the plain binding point with no VAO bound.
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.triangleIndexBuffer);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.triangleIndices, gl.STATIC_DRAW);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.lineIndexBuffer);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.lineIndices, gl.STATIC_DRAW);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
 
     this.triangleIndexCount = mesh.triangleIndices.length;
-    this.lineIndexCount = mesh.lineIndices.length;
+    this.lineIndexCount = 0; // stale: the caller re-uploads lines if needed
+    this.checkOutOfMemory();
+  }
+
+  uploadLines(lineIndices) {
+    const gl = this.gl;
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.lineIndexBuffer);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, lineIndices, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+    this.lineIndexCount = lineIndices.length;
+    this.checkOutOfMemory();
+  }
+
+  // WebGL doesn't throw on errors: you have to ask. bufferData reports
+  // OUT_OF_MEMORY when the GPU can't fit a buffer.
+  checkOutOfMemory() {
+    const gl = this.gl;
+    let err, oom = false;
+    while ((err = gl.getError()) !== gl.NO_ERROR) if (err === gl.OUT_OF_MEMORY) oom = true;
+    if (oom || gl.isContextLost()) {
+      this.triangleIndexCount = 0;
+      this.lineIndexCount = 0;
+      throw new Error('The GPU ran out of memory for this grid size.');
+    }
   }
 
   resize() {
@@ -174,6 +206,13 @@ export class TerrainRenderer {
 
     gl.clearColor(fog[0], fog[1], fog[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // Start timing the GPU work (results arrive a few frames later).
+    let query = null;
+    if (this.timerExt && this.pendingQueries.length < 4) {
+      query = gl.createQuery();
+      gl.beginQuery(this.timerExt.TIME_ELAPSED_EXT, query);
+    }
 
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.uniforms.uViewProj, false, viewProj);
@@ -210,6 +249,28 @@ export class TerrainRenderer {
     }
 
     gl.bindVertexArray(null);
+
+    if (query) {
+      gl.endQuery(this.timerExt.TIME_ELAPSED_EXT);
+      this.pendingQueries.push(query);
+    }
+    this.collectTimerResults();
+  }
+
+  collectTimerResults() {
+    const gl = this.gl;
+    while (this.pendingQueries.length) {
+      const q = this.pendingQueries[0];
+      if (!gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE)) break;
+      const disjoint = gl.getParameter(this.timerExt.GPU_DISJOINT_EXT);
+      if (!disjoint) {
+        const ms = gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6; // ns -> ms
+        // Smooth it so the number is readable.
+        this.gpuMs = this.gpuMs === null ? ms : this.gpuMs * 0.9 + ms * 0.1;
+      }
+      gl.deleteQuery(q);
+      this.pendingQueries.shift();
+    }
   }
 }
 

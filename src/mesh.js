@@ -69,27 +69,35 @@ export function buildTerrainMesh(heightfield, worldSize, heightScale) {
     }
   }
 
-  // ---- Wireframe indices: each edge once, drawn with gl.LINES ----
-  // WebGL has no "glPolygonMode(GL_LINE)" like desktop OpenGL, so to see the
-  // triangles we build a second index buffer of line segments.
-  // Per quad we emit its top edge (a-b), left edge (a-c) and diagonal (b-c);
-  // the last row/column get their closing edges.
-  const lines = [];
-  for (let z = 0; z < size; z++) {
-    for (let x = 0; x < size; x++) {
-      const a = z * size + x;
-      if (x < size - 1) lines.push(a, a + 1);                       // horizontal
-      if (z < size - 1) lines.push(a, a + size);                    // vertical
-      if (x < size - 1 && z < size - 1) lines.push(a + 1, a + size); // diagonal b-c
-    }
-  }
-  const lineIndices = new Uint32Array(lines);
-
   return {
     vertexData,
     triangleIndices,
-    lineIndices,
     vertexCount: size * size,
     triangleCount: quads * 2,
   };
+}
+
+// Wireframe indices: each edge once, drawn with gl.LINES.
+// WebGL has no "glPolygonMode(GL_LINE)" like desktop OpenGL, so to see the
+// triangles we build a second index buffer of line segments.
+// Per quad we emit its top edge (a-b), left edge (a-c) and diagonal (b-c);
+// the last row/column get their closing edges.
+//
+// Only depends on the grid size, not the heights, and is only built when
+// wireframe is switched on (at 4097x4097 it's 100 million indices = 400 MB).
+export function buildLineIndices(size) {
+  const edges = 2 * size * (size - 1) + (size - 1) * (size - 1);
+  // Preallocate a typed array: a plain JS array of 100M numbers would need
+  // several GB and be very slow to grow.
+  const lines = new Uint32Array(edges * 2);
+  let i = 0;
+  for (let z = 0; z < size; z++) {
+    for (let x = 0; x < size; x++) {
+      const a = z * size + x;
+      if (x < size - 1) { lines[i++] = a; lines[i++] = a + 1; }                       // horizontal
+      if (z < size - 1) { lines[i++] = a; lines[i++] = a + size; }                    // vertical
+      if (x < size - 1 && z < size - 1) { lines[i++] = a + 1; lines[i++] = a + size; } // diagonal b-c
+    }
+  }
+  return lines;
 }
