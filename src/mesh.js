@@ -1,6 +1,7 @@
 // Turn a heightfield into triangles.
 //
 import { buildLodIndexBuffers, computeLevelErrors } from './lod.js'; // [GEOMIPMAPPING]
+import { buildQuadtree, buildPatchIndices } from './cdlod.js';        // [CDLOD]
 
 // Every grid point becomes one vertex. Every grid square ("quad") between
 // four neighbouring vertices becomes two triangles:
@@ -132,7 +133,14 @@ export function buildChunkedTerrain(heightfield, worldSize, chunkQuads) {
     }
   }
 
+  // [CDLOD] The quadtree's bounding boxes, and the patch index buffer. The
+  // patch is C x C quads, the same as a chunk, so it reuses gridCoords.
+  // (Built alongside the chunks so you can switch LOD mode without a rebuild.)
+  const quadtree = buildQuadtree(heightfield, C);
+  const patch = buildPatchIndices(C);
+
   return {
+    quadtree, patch, // [CDLOD]
     chunks,
     chunkQuads: C,
     chunksPerSide,

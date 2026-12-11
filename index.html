@@ -24,6 +24,7 @@
     #panel h2 { font-size: 13px; margin: 12px 0 4px; padding-top: 8px; border-top: 1px solid #444; }
     #panel label.check { display: flex; gap: 6px; }
     kbd { font-size: 11px; color: #aaa; border: 1px solid #555; border-radius: 3px; padding: 0 3px; }
+    .inactive { opacity: 0.35; pointer-events: none; } /* [CDLOD] other mode's controls */
     #status { margin-top: 8px; color: #fc6; }
     #status:empty { display: none; }
     #help { margin-top: 8px; color: #aaa; font-size: 12px; line-height: 1.4; }
@@ -33,7 +34,7 @@
   <canvas id="gl"></canvas>
 
   <div id="panel">
-    <h1>Heightfield terrain: GeoMipMapping + GPU heightmap</h1>
+    <h1>Heightfield terrain: CDLOD</h1>
 
     <label>Grid size
       <select id="size">
@@ -77,7 +78,7 @@
 
     <!-- [CHUNKS] + [FRUSTUM CULLING] controls -->
     <h2>Chunks &amp; culling</h2>
-    <label>Chunk size
+    <label>Chunk / patch
       <select id="chunkQuads">
         <option value="16">16 × 16 quads</option>
         <option value="32">32 × 32 quads</option>
@@ -97,11 +98,27 @@
       </select><span></span>
     </label>
 
+    <!-- [CDLOD] LOD mode: CDLOD or the previous step's GeoMipMapping -->
+    <h2>Level of detail</h2>
+    <label>LOD mode
+      <select id="lodMode">
+        <option value="cdlod" selected>CDLOD (quadtree + morph)</option>
+        <option value="geomipmapping">GeoMipMapping (chunks)</option>
+      </select><span></span>
+    </label>
+
+    <!-- [CDLOD] controls -->
+    <div data-mode="cdlod">
+      <label>LOD distance <input id="lodDistance" type="range" min="3" max="16" step="0.5" value="4"><output></output></label>
+      <label class="check"><input id="morph" type="checkbox" checked> Geomorphing <kbd>M</kbd></label>
+    </div>
+
     <!-- [GEOMIPMAPPING] controls -->
-    <h2>GeoMipMapping (LOD)</h2>
-    <label class="check"><input id="lod" type="checkbox" checked> Level of detail <kbd>L</kbd></label>
-    <label>Max error px <input id="maxPixelError" type="range" min="0.25" max="32" step="0.25" value="2"><output></output></label>
-    <label class="check"><input id="stitch" type="checkbox" checked> Fix cracks (stitching) <kbd>C</kbd></label>
+    <div data-mode="geomipmapping">
+      <label class="check"><input id="lod" type="checkbox" checked> Level of detail <kbd>L</kbd></label>
+      <label>Max error px <input id="maxPixelError" type="range" min="0.25" max="32" step="0.25" value="2"><output></output></label>
+      <label class="check"><input id="stitch" type="checkbox" checked> Fix cracks (stitching) <kbd>C</kbd></label>
+    </div>
 
     <div id="status"></div>
     <div id="stats"></div>
@@ -109,7 +126,8 @@
       Drag: look around · WASD: move · Q/E: down/up · Shift: fast · Wheel: speed<br>
       fps is capped by vsync; <b>gpu frame</b> is the real cost.<br>
       Try: show boxes, freeze, then fly out (S, E) to see what was culled.<br>
-      LOD: tint by LOD level + wireframe, freeze, fly out to see the rings.
+      LOD: tint by LOD level + wireframe, freeze, fly out to see the rings.<br>
+      CDLOD: turn off morphing (M) and fly slowly to see popping return.
     </div>
   </div>
 

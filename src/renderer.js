@@ -58,6 +58,7 @@
 import { extractFrustumPlanes, boxInFrustum } from './frustum.js'; // [FRUSTUM CULLING]
 import { invert, transformPoint } from './math.js';
 import { selectLevels } from './lod.js'; // [GEOMIPMAPPING]
+import { computeRanges, selectNodes } from './cdlod.js'; // [CDLOD]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
 //
@@ -71,12 +72,20 @@ import { selectLevels } from './lod.js'; // [GEOMIPMAPPING]
 // NOW the only input is the vertex's (x, z) inside its chunk. The rest is
 // computed here, on the GPU, for every vertex, every frame. (It's the same
 // maths mesh.js used to do on the CPU.)
+// [CDLOD] The vertex shader learned two things (marked [CDLOD] inside):
+//   - uNodeStep: texels between vertices. A level-L CDLOD node is the same
+//     grid stretched: step = 2^L. GeoMipMapping chunks use step 1.
+//   - GEOMORPHING: odd vertices slide onto their even neighbour as the
+//     vertex gets close to the end of its level's distance range.
 const VERTEX_SHADER = `#version 300 es
-layout(location = 0) in vec2 aGridPos;   // (x, z) inside the chunk, 0..chunkQuads
+layout(location = 0) in vec2 aGridPos;   // (x, z) inside the chunk/patch, 0..N
 
 uniform mat4 uViewProj;           // world space -> clip space
 uniform highp sampler2D uHeightmap; // R32F: one height (0..1) per texel
-uniform ivec2 uChunkOrigin;       // first texel of this chunk
+uniform ivec2 uChunkOrigin;       // first texel of this chunk / [CDLOD] node
+uniform int uNodeStep;            // [CDLOD] texels between vertices (2^level)
+uniform vec2 uMorphRange;         // [CDLOD] (start, end) distance of the morph
+uniform vec3 uLodCameraPos;       // [CDLOD] (x, height above ground, z) of the LOD camera
 uniform int uGridSize;            // heightmap width/height in texels
 uniform float uCellSize;          // metres between texels
 uniform float uHalfWorld;         // half the world size, to centre it
@@ -84,6 +93,7 @@ uniform float uHeightScale;       // metres for height 1.0
 
 out vec3 vWorldPos;
 out vec3 vNormal;
+out float vMorph;                 // [CDLOD] 0..1, for the debug tint
 
 // Height in metres of texel g, clamped to the edge of the map.
 float heightAt(ivec2 g) {
@@ -91,24 +101,64 @@ float heightAt(ivec2 g) {
   return texelFetch(uHeightmap, g, 0).r * uHeightScale;
 }
 
-void main() {
-  // Which texel of the whole heightmap is this vertex?
-  ivec2 g = uChunkOrigin + ivec2(aGridPos);
+// Position of texel g: grid coordinates -> metres, height from the texture.
+vec3 positionAt(ivec2 g) {
+  return vec3(float(g.x) * uCellSize - uHalfWorld,
+              heightAt(g),
+              float(g.y) * uCellSize - uHalfWorld);
+}
 
-  // Position: grid coordinates -> metres, height from the texture.
-  vec3 pos = vec3(float(g.x) * uCellSize - uHalfWorld,
-                  heightAt(g),
-                  float(g.y) * uCellSize - uHalfWorld);
-
-  // Normal from central differences: the heights left/right and up/down of
-  // this vertex (was in mesh.js). Neighbours in OTHER chunks are just other
-  // texels, so normals match across chunk borders automatically.
+// Normal from central differences: the heights left/right and up/down of
+// this texel (was in mesh.js). Neighbours in OTHER chunks are just other
+// texels, so normals match across chunk borders automatically.
+vec3 normalAt(ivec2 g) {
   float hL = heightAt(g - ivec2(1, 0));
   float hR = heightAt(g + ivec2(1, 0));
   float hD = heightAt(g - ivec2(0, 1));
   float hU = heightAt(g + ivec2(0, 1));
-  vNormal = normalize(vec3(hL - hR, 2.0 * uCellSize, hD - hU));
+  return normalize(vec3(hL - hR, 2.0 * uCellSize, hD - hU));
+}
 
+void main() {
+  // Which texel of the whole heightmap is this vertex?
+  // [CDLOD] BEFORE: uChunkOrigin + ivec2(aGridPos)  (always 1 texel apart)
+  //         NOW:    the patch is stretched by uNodeStep.
+  ivec2 grid = ivec2(aGridPos);
+  ivec2 g = uChunkOrigin + grid * uNodeStep;
+  vec3 pos = positionAt(g);
+  vec3 normal = normalAt(g);
+
+  // ===========================================================================
+  // [CDLOD] Geomorphing.
+  // The next coarser level only has the EVEN vertices of this patch. Over the
+  // morph zone (uMorphRange), each odd vertex slides to its even neighbour at
+  // the lower coordinate:
+  //
+  //     even   odd   even            even         even
+  //      *------*------*      ->      *------------*     (odd one now sits
+  //                                                       on the left one)
+  //
+  // At k = 1 the mesh is exactly the coarser level's mesh, so when the parent
+  // node takes over there's nothing to pop. And because the vertex's distance
+  // decides k, two nodes sharing an edge always agree on where it is: no
+  // cracks, no stitching.
+  // ===========================================================================
+  float k = 0.0;
+  if (uMorphRange.y > uMorphRange.x) {
+    // Horizontal distance + the camera's height above the ground (which is
+    // uLodCameraPos.y): the same measure node selection uses (see cdlod.js).
+    float d = distance(vec3(pos.x, 0.0, pos.z), uLodCameraPos);
+    k = clamp((d - uMorphRange.x) / (uMorphRange.y - uMorphRange.x), 0.0, 1.0);
+  }
+  if (k > 0.0) {
+    ivec2 odd = grid & 1;                       // 1 where the coordinate is odd
+    ivec2 target = g - odd * uNodeStep;         // even neighbour (same g if even)
+    pos = mix(pos, positionAt(target), k);
+    normal = normalize(mix(normal, normalAt(target), k));
+  }
+
+  vMorph = k;
+  vNormal = normal;
   vWorldPos = pos;
   gl_Position = uViewProj * vec4(pos, 1.0);
 }
@@ -119,6 +169,7 @@ precision highp float;
 
 in vec3 vWorldPos;
 in vec3 vNormal;
+in float vMorph;           // [CDLOD]
 
 uniform vec3 uCameraPos;
 uniform float uHeightScale;
@@ -127,6 +178,7 @@ uniform vec3 uFogColor;
 uniform float uFogDensity;
 uniform bool uWireframe;
 uniform vec3 uChunkTint;   // [CHUNKS] debug: a colour per chunk (0,0,0 = off)
+uniform vec3 uTintNext;    // [CDLOD] next level's colour: tint blends towards it while morphing
 
 out vec4 outColor;
 
@@ -156,7 +208,8 @@ void main() {
   // [CHUNKS] Debug tint so you can see where one chunk ends and the next starts.
   // [GEOMIPMAPPING] Stronger tint, and no fog with a debug tint, so the
   // colours stay readable when you fly far out to inspect the LOD rings.
-  if (uChunkTint != vec3(0.0)) albedo = mix(albedo, uChunkTint, 0.6);
+  // [CDLOD] The LOD tint fades into the next level's colour as it morphs.
+  if (uChunkTint != vec3(0.0)) albedo = mix(albedo, mix(uChunkTint, uTintNext, vMorph), 0.6);
 
   // --- Simple lighting: Lambert diffuse + sky ambient ---
   float diffuse = max(dot(n, uSunDir), 0.0);
@@ -223,7 +276,9 @@ export class TerrainRenderer {
     for (const name of ['uViewProj', 'uCameraPos', 'uHeightScale', 'uSunDir',
                         'uFogColor', 'uFogDensity', 'uWireframe', 'uChunkTint',
                         // [GPU HEIGHTMAP]
-                        'uHeightmap', 'uChunkOrigin', 'uGridSize', 'uCellSize', 'uHalfWorld']) {
+                        'uHeightmap', 'uChunkOrigin', 'uGridSize', 'uCellSize', 'uHalfWorld',
+                        // [CDLOD]
+                        'uNodeStep', 'uMorphRange', 'uLodCameraPos', 'uTintNext']) {
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
 
@@ -238,6 +293,10 @@ export class TerrainRenderer {
     // the heightmap texture, and ONE VAO + vertex buffer holding the grid
     // that all chunks share. (Replaces the per-chunk VAOs from [CHUNKS].)
     this.heightmap = gl.createTexture();
+
+    // [CDLOD] The patch's index buffers (triangles + wireframe lines).
+    this.cdlodTriBuffer = gl.createBuffer();
+    this.cdlodLineBuffer = gl.createBuffer();
     this.gridVao = gl.createVertexArray();
     this.gridBuffer = gl.createBuffer();
 
@@ -337,6 +396,14 @@ export class TerrainRenderer {
     gl.vertexAttribPointer(0, 2, gl.UNSIGNED_BYTE, false, 0, 0);
     gl.bindVertexArray(null);
 
+    // [CDLOD] Upload the patch index buffers and keep the quadtree bounds.
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.cdlodTriBuffer);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, terrain.patch.triangleIndices, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.cdlodLineBuffer);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, terrain.patch.lineIndices, gl.STATIC_DRAW);
+    this.patch = terrain.patch;
+    this.quadtree = terrain.quadtree;
+
     // (3) Chunks: no GPU objects, just where they are and what they need.
     for (const chunk of terrain.chunks) {
       this.chunks.push({
@@ -390,22 +457,33 @@ export class TerrainRenderer {
   //               the same; different when "freeze culling" is on.
   // Returns stats about what was drawn.
   //
-  // [GEOMIPMAPPING] new options:
-  //   lod:             false = everything at level 0 (like before)
+  // [GEOMIPMAPPING] options:
+  //   lod:             false = everything at full detail
   //   lodCameraPos:    where distances are measured from (frozen camera when
   //                    "freeze" is on, so you can fly out and look at the rings)
   //   pixelsPerRadian: converts "metres of error at distance d" into pixels
   //   maxPixelError:   how much error (in pixels) is acceptable
   //   stitch:          false = don't fix cracks (to see them)
   //   tintMode:        'none' | 'chunks' | 'lod'
+  // [CDLOD] options:
+  //   lodMode:         'cdlod' | 'geomipmapping'
+  //   lodDistance:     range[0] in leaf-node sizes (bigger = more detail)
+  //   morph:           false = no geomorphing (to see popping and cracks)
+  //   lodCameraHeight: height of the LOD camera above the ground under it
   render({ viewProj, cullViewProj, cameraPos, heightScale, worldSize, drawMode,
            culling, tintMode, showBoxes, showFrustum,
-           lod, lodCameraPos, pixelsPerRadian, maxPixelError, stitch }) {
+           lod, lodCameraPos, pixelsPerRadian, maxPixelError, stitch,
+           lodMode, lodDistance, morph, lodCameraHeight }) {
     const gl = this.gl;
     const fog = [0.62, 0.74, 0.86];
 
     gl.clearColor(fog[0], fog[1], fog[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // Nothing uploaded yet (the first frames, while the terrain generates).
+    if (!this.quadtree || !this.lod) {
+      return { totalChunks: 0, visibleChunks: 0, drawCalls: 0, trianglesDrawn: 0, levelCounts: [], selectMs: 0 };
+    }
 
     // Start timing the GPU work (results arrive a few frames later).
     let query = null;
@@ -414,38 +492,92 @@ export class TerrainRenderer {
       gl.beginQuery(this.timerExt.TIME_ELAPSED_EXT, query);
     }
 
-    // =========================================================================
-    // [FRUSTUM CULLING] Decide which chunks are visible, BEFORE drawing.
-    // 6 planes from the matrix, then one box-vs-planes test per chunk.
-    // =========================================================================
-    const cullStart = performance.now();
+    // [FRUSTUM CULLING] 6 planes from the culling camera's matrix.
     const planes = extractFrustumPlanes(cullViewProj);
-    // [GPU HEIGHTMAP] Box heights are stored 0..1; scale them to metres now,
-    // so the Height slider works without rebuilding anything.
-    for (const chunk of this.chunks) {
-      chunk.min[1] = chunk.minH * heightScale;
-      chunk.max[1] = chunk.maxH * heightScale;
-    }
-    const visible = [];
-    for (const chunk of this.chunks) {
-      chunk.visible = !culling || boxInFrustum(planes, chunk.min, chunk.max);
-      if (chunk.visible) visible.push(chunk);
-    }
-    const cullMs = performance.now() - cullStart;
 
     // =========================================================================
-    // [GEOMIPMAPPING] Choose a level + stitching variant for every chunk.
-    // (All chunks, not only visible ones: a culled chunk's level still
-    // decides how its visible neighbour stitches its edge.)
+    // [CDLOD] BEFORE: culling + LOD selection worked on the fixed chunks, and
+    // the draw loop drew chunks. NOW both LOD modes produce the same thing, a
+    // DRAW LIST, and one loop below draws it. Each item says:
+    //   origin, step      which texels the patch covers (step = 2^level)
+    //   morphRange        [CDLOD] where it morphs (0,0 = never)
+    //   part              which slice of which index buffer
+    //   level, box        for stats, tint and the debug boxes
     // =========================================================================
-    const lodStart = performance.now();
-    if (lod) {
-      selectLevels(this.chunks, this.chunksPerSide, lodCameraPos, pixelsPerRadian, maxPixelError, stitch,
-                   heightScale); // [GPU HEIGHTMAP] errors are 0..1 now
+    const items = [];
+    const selectStart = performance.now();
+    let lodStats;
+    // [CDLOD] LOD distances: horizontal + height above ground (see cdlod.js).
+    const lodCamera = [lodCameraPos[0], Math.max(lodCameraHeight, 0), lodCameraPos[2]];
+
+    if (lodMode === 'cdlod') {
+      // =======================================================================
+      // [CDLOD] Quadtree selection: culling and LOD in one walk of the tree.
+      // =======================================================================
+      const tree = this.quadtree;
+      const leafWorldSize = tree.N * this.cellSize;
+      const r = computeRanges(tree.levelCount, leafWorldSize, lodDistance);
+      const nodes = selectNodes(tree, this.patch, {
+        lodCamera, ranges: r.ranges, planes, culling,
+        cellSize: this.cellSize, halfWorld: this.halfWorld, heightScale,
+      });
+      for (const node of nodes) {
+        items.push({
+          origin: [node.x, node.z],
+          step: node.size / tree.N,
+          morphRange: morph ? [r.morphStart[node.level], r.morphEnd[node.level]] : [0, 0],
+          part: node.part,
+          triBuffer: this.cdlodTriBuffer, lineBuffer: this.cdlodLineBuffer,
+          level: node.level,
+          box: node.box,
+          tint: this.debugTint(node.x / node.size, node.z / node.size),
+        });
+      }
+      lodStats = { levelCount: tree.levelCount, totalNodes: nodes.length };
+      this.debugBoxes = items.map((it) => ({ ...it.box, color: LOD_COLORS[it.level % LOD_COLORS.length] }));
     } else {
-      for (const chunk of this.chunks) { chunk.level = 0; chunk.stitchMask = 0; }
+      // =======================================================================
+      // GeoMipMapping path: everything below is the previous step's code,
+      // now filling the draw list instead of drawing directly.
+      // =======================================================================
+      // [GPU HEIGHTMAP] Box heights are stored 0..1; scale them to metres now,
+      // so the Height slider works without rebuilding anything.
+      for (const chunk of this.chunks) {
+        chunk.min[1] = chunk.minH * heightScale;
+        chunk.max[1] = chunk.maxH * heightScale;
+      }
+      // [FRUSTUM CULLING] Decide which chunks are visible, BEFORE drawing.
+      const visible = [];
+      for (const chunk of this.chunks) {
+        chunk.visible = !culling || boxInFrustum(planes, chunk.min, chunk.max);
+        if (chunk.visible) visible.push(chunk);
+      }
+      // [GEOMIPMAPPING] Choose a level + stitching variant for every chunk.
+      // (All chunks, not only visible ones: a culled chunk's level still
+      // decides how its visible neighbour stitches its edge.)
+      if (lod) {
+        selectLevels(this.chunks, this.chunksPerSide, lodCameraPos, pixelsPerRadian, maxPixelError, stitch,
+                     heightScale); // [GPU HEIGHTMAP] errors are 0..1 now
+      } else {
+        for (const chunk of this.chunks) { chunk.level = 0; chunk.stitchMask = 0; }
+      }
+      for (const chunk of visible) {
+        items.push({
+          origin: chunk.origin, step: 1, morphRange: [0, 0],
+          // [GEOMIPMAPPING] Which slice of the shared index buffer to draw.
+          part: this.lod.variants[chunk.level][chunk.stitchMask],
+          triBuffer: this.triangleIndexBuffer, lineBuffer: this.lineIndexBuffer,
+          level: chunk.level,
+          box: { min: chunk.min, max: chunk.max },
+          tint: chunk.tint,
+        });
+      }
+      lodStats = { levelCount: this.lod.levelCount, totalNodes: this.chunks.length };
+      this.debugBoxes = this.chunks.map((c) => ({
+        min: c.min, max: c.max, color: c.visible ? [0.1, 0.9, 0.2] : [0.95, 0.15, 0.1],
+      }));
     }
-    const lodMs = performance.now() - lodStart;
+    const selectMs = performance.now() - selectStart;
 
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.uniforms.uViewProj, false, viewProj);
@@ -457,6 +589,7 @@ export class TerrainRenderer {
     // world keeps the far edge hazy at any size. Haze with distance is also
     // what makes big landscapes READ as big ("aerial perspective").
     gl.uniform1f(this.uniforms.uFogDensity, 1.0 / worldSize);
+    gl.uniform3fv(this.uniforms.uLodCameraPos, lodCamera); // [CDLOD] morph distances
 
     // [GPU HEIGHTMAP] The heightmap on texture unit 0, and what the vertex
     // shader needs to turn texel coordinates into metres.
@@ -469,17 +602,26 @@ export class TerrainRenderer {
 
     // [GPU HEIGHTMAP] BEFORE: each chunk bound its own VAO inside the loop.
     // NOW: every chunk uses the same grid, so bind it once for all of them.
+    // [CDLOD] CDLOD nodes use the same grid too (patch N = chunk size).
     gl.bindVertexArray(this.gridVao);
 
     let drawCalls = 0;
 
-    // [GEOMIPMAPPING] Stats: triangles and chunks per level actually drawn.
+    // Stats: triangles and items per level actually drawn.
     let trianglesDrawn = 0;
-    const levelCounts = new Array(this.lod ? this.lod.levelCount : 0).fill(0);
-    for (const chunk of visible) {
-      trianglesDrawn += this.lod.variants[chunk.level][chunk.stitchMask].triCount / 3;
-      levelCounts[chunk.level]++;
+    const levelCounts = new Array(lodStats.levelCount).fill(0);
+    for (const item of items) {
+      trianglesDrawn += item.part.triCount / 3;
+      levelCounts[item.level]++;
     }
+
+    // Per-item uniforms, shared by the triangle and wireframe passes.
+    const setItemUniforms = (item) => {
+      // [GPU HEIGHTMAP] which part of the heightmap; [CDLOD] how stretched
+      gl.uniform2i(this.uniforms.uChunkOrigin, item.origin[0], item.origin[1]);
+      gl.uniform1i(this.uniforms.uNodeStep, item.step);
+      gl.uniform2f(this.uniforms.uMorphRange, item.morphRange[0], item.morphRange[1]); // [CDLOD]
+    };
 
     if (drawMode === 'solid' || drawMode === 'both') {
       // Push filled triangles slightly back in depth so the wireframe
@@ -493,27 +635,28 @@ export class TerrainRenderer {
       // =======================================================================
       // [CHUNKS] BEFORE: one gl.drawElements() for the whole terrain.
       //          NOW:    one gl.drawElements() per VISIBLE chunk.
+      // [CDLOD]  ...or per selected quadtree node (or node quarter).
       // =======================================================================
-      for (const chunk of visible) {
-        const tint = tintMode === 'chunks' ? chunk.tint
-                   : tintMode === 'lod' ? LOD_COLORS[chunk.level % LOD_COLORS.length] // [GEOMIPMAPPING]
+      for (const item of items) {
+        const levelColor = LOD_COLORS[item.level % LOD_COLORS.length];
+        const tint = tintMode === 'chunks' ? item.tint
+                   : tintMode === 'lod' ? levelColor // [GEOMIPMAPPING]
                    : NO_TINT;
         gl.uniform3fv(this.uniforms.uChunkTint, tint);
-        // [GPU HEIGHTMAP] BEFORE: gl.bindVertexArray(chunk.vao) (this chunk's
-        // vertices). NOW: just tell the shader which part of the heightmap.
-        gl.uniform2i(this.uniforms.uChunkOrigin, chunk.origin[0], chunk.origin[1]);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.triangleIndexBuffer); // shared indices
-
-        // [GEOMIPMAPPING] Which slice of the shared index buffer to draw.
-        const variant = this.lod.variants[chunk.level][chunk.stitchMask];
+        // [CDLOD] While morphing, the LOD tint blends into the next level's colour.
+        gl.uniform3fv(this.uniforms.uTintNext,
+          tintMode === 'lod' ? LOD_COLORS[(item.level + 1) % LOD_COLORS.length] : tint);
+        setItemUniforms(item);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, item.triBuffer); // shared indices
 
         // ======================================================
         //  THIS is the line that draws the terrain's triangles,
-        //  once per chunk. Uint16 indices (UNSIGNED_SHORT).
+        //  once per chunk/node. Uint16 indices (UNSIGNED_SHORT).
         //  [GEOMIPMAPPING] BEFORE: (..., allIndices, ..., 0)
         //                  NOW:    (..., variant count, ..., variant byte offset)
+        //  [CDLOD] same call; `part` is the whole patch or one quarter of it.
         // ======================================================
-        gl.drawElements(gl.TRIANGLES, variant.triCount, gl.UNSIGNED_SHORT, variant.triOffset * 2);
+        gl.drawElements(gl.TRIANGLES, item.part.triCount, gl.UNSIGNED_SHORT, item.part.triOffset * 2);
         drawCalls++;
       }
 
@@ -523,21 +666,19 @@ export class TerrainRenderer {
     if (drawMode === 'wire' || drawMode === 'both') {
       gl.uniform1i(this.uniforms.uWireframe, 1);
       // [CHUNKS] Same loop for the wireframe, with the shared line indices.
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.lineIndexBuffer);
-      for (const chunk of visible) {
-        gl.uniform2i(this.uniforms.uChunkOrigin, chunk.origin[0], chunk.origin[1]); // [GPU HEIGHTMAP]
-        // [GEOMIPMAPPING] Same idea: this chunk's variant of the line indices.
-        const variant = this.lod.variants[chunk.level][chunk.stitchMask];
-        gl.drawElements(gl.LINES, variant.lineCount, gl.UNSIGNED_SHORT, variant.lineOffset * 2);
+      for (const item of items) {
+        setItemUniforms(item);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, item.lineBuffer);
+        gl.drawElements(gl.LINES, item.part.lineCount, gl.UNSIGNED_SHORT, item.part.lineOffset * 2);
         drawCalls++;
       }
     }
 
     gl.bindVertexArray(null);
 
-    // [FRUSTUM CULLING] Debug overlay: chunk boxes and the culling frustum.
+    // [FRUSTUM CULLING] Debug overlay: boxes and the culling frustum.
     if (showBoxes || showFrustum) {
-      this.drawDebugLines(viewProj, showBoxes, showFrustum ? cullViewProj : null);
+      this.drawDebugLines(viewProj, showBoxes ? this.debugBoxes : [], showFrustum ? cullViewProj : null);
     }
 
     if (query) {
@@ -547,29 +688,29 @@ export class TerrainRenderer {
     this.collectTimerResults();
 
     return {
-      totalChunks: this.chunks.length,
-      visibleChunks: visible.length,
+      totalChunks: lodStats.totalNodes,
+      visibleChunks: items.length,
       drawCalls,
       trianglesDrawn,  // [GEOMIPMAPPING] now depends on each chunk's level
-      levelCounts,     // [GEOMIPMAPPING] how many visible chunks at each level
-      cullMs,
-      lodMs,           // [GEOMIPMAPPING]
+      levelCounts,     // [GEOMIPMAPPING] how many visible chunks/nodes at each level
+      selectMs,        // [CDLOD] culling + LOD selection together
     };
   }
 
-  // [FRUSTUM CULLING] Draw every chunk's bounding box (green = drawn,
-  // red = culled) and the outline of the culling frustum (yellow).
-  drawDebugLines(viewProj, showBoxes, frustumViewProj) {
+  // [CHUNKS] A checkerboard of distinct debug colours, so neighbours differ.
+  debugTint(x, z) { return debugTint(x, z); }
+
+  // [FRUSTUM CULLING] Draw bounding boxes and the outline of the culling
+  // frustum (yellow). GeoMipMapping: every chunk, green = drawn, red = culled.
+  // [CDLOD] every drawn node, in its LOD level's colour.
+  drawDebugLines(viewProj, boxes, frustumViewProj) {
     const gl = this.gl;
     const verts = [];
     const line = (p, q, color) => verts.push(...p, ...color, ...q, ...color);
 
-    if (showBoxes) {
-      for (const c of this.chunks) {
-        const color = c.visible ? [0.1, 0.9, 0.2] : [0.95, 0.15, 0.1];
-        const corners = boxCorners(c.min, c.max);
-        for (const [i, j] of BOX_EDGES) line(corners[i], corners[j], color);
-      }
+    for (const b of boxes) {
+      const corners = boxCorners(b.min, b.max);
+      for (const [i, j] of BOX_EDGES) line(corners[i], corners[j], b.color);
     }
 
     if (frustumViewProj) {

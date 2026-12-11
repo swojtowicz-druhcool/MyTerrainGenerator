@@ -26,6 +26,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 3 | `src/mesh.js` | Cut the grid into chunks: a bounding box and LOD errors per chunk, and the one small grid all chunks share |
 | 4 | `src/frustum.js` | Frustum planes from the camera matrix, box-vs-frustum test |
 | 4b | `src/lod.js` | GeoMipMapping: index buffers per detail level, crack stitching, per-frame level choice |
+| 4c | `src/cdlod.js` | CDLOD: quadtree bounds, the patch mesh, distance ranges, node selection |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -70,6 +71,45 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 4 (done): CDLOD
+
+Every change is tagged **`[CDLOD]`**. The core is the new file `src/cdlod.js`,
+which opens with an explanation of the whole technique. GeoMipMapping is still
+there: switch with **LOD mode** to compare.
+
+| Where | What changed |
+|-------|--------------|
+| `src/cdlod.js` | **New.** `buildQuadtree` (min/max height per node), `buildPatchIndices` (one N×N patch, laid out quadrant by quadrant so a quarter can be drawn alone), `computeRanges` (distance range + morph zone per level), `selectNodes` (one tree walk does culling and LOD) |
+| `src/renderer.js` | **Vertex shader:** `uNodeStep` stretches the patch to the node's size; **geomorphing** slides odd vertices onto their even neighbour across the morph zone. `render()` now builds a *draw list* from either LOD mode and draws it with one loop |
+| `src/mesh.js` | Also builds the quadtree and patch (so switching mode needs no rebuild) |
+| `src/main.js`, `index.html` | LOD mode, LOD distance, geomorphing toggle, height above ground for LOD distances |
+
+Why CDLOD beats GeoMipMapping:
+
+* **No popping.** A level morphs into the next one *before* the switch, so the
+  switch changes nothing on screen.
+* **No cracks without stitching.** Neighbours differ by at most one level, and
+  the finer one is fully morphed where they meet, so their edges are identical.
+* **Few draw calls.** Far away, one quadtree node covers what was hundreds of
+  chunks. At 4097² from the same view: 40 draw calls vs 2,640, selection
+  0.06 ms vs 2 ms.
+
+The one subtle part, distance measurement: node selection ("nearest point of
+this box") and the vertex shader ("this vertex") must use the *same* measure,
+or edges stop matching. An automated test (random cameras, steep and gentle
+terrain, several patch sizes) caught exactly that with plain 3D distance on
+tall bounding boxes. The fix: horizontal distance plus the camera's height above
+the ground, and LOD distance ≥ 3. The test then passed 400k edge checks.
+
+Things to try:
+
+* **Tint: LOD level** + Solid + wireframe: colours *blend* into the next level
+  where morphing happens. Watch the wireframe triangles fold together as you fly.
+* Turn **Geomorphing off (M)** and fly slowly: popping is back, and so are
+  hairline cracks between levels.
+* **Show chunk boxes** in CDLOD mode: the selected quadtree nodes, coloured by level.
+* Compare `draw calls` and `select` between the two LOD modes on 4097².
 
 ## Step 3 (done): heightmap on the GPU
 
@@ -160,7 +200,7 @@ Recommended order:
 3. ✅ **Move the heightmap to the GPU**. Store heights in a texture and have the
    vertex shader displace one reusable flat grid. This removes per-chunk vertex
    buffers and is how modern terrain renderers work.
-4. **Quadtree LOD → CDLOD** (Strugar, 2009). A quadtree picks node sizes by
+4. ✅ **Quadtree LOD → CDLOD** (Strugar, 2009). A quadtree picks node sizes by
    distance, and **geomorphing** in the vertex shader blends between levels so
    nothing pops. It's roughly the modern standard for heightfields, and it combines 1–3.
 5. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;

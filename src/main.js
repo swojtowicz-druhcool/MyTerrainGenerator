@@ -65,6 +65,14 @@ function readParams() {
   params.lod = $('lod').checked;
   params.maxPixelError = parseFloat($('maxPixelError').value);
   params.stitch = $('stitch').checked;
+  // [CDLOD] options
+  params.lodMode = $('lodMode').value;
+  params.lodDistance = parseFloat($('lodDistance').value);
+  params.morph = $('morph').checked;
+  // Grey out the controls that don't apply to the current LOD mode.
+  for (const el of document.querySelectorAll('[data-mode]')) {
+    el.classList.toggle('inactive', el.dataset.mode !== params.lodMode);
+  }
 
   // Show slider values next to the sliders.
   for (const input of document.querySelectorAll('#panel input[type=range]')) {
@@ -135,7 +143,8 @@ async function regenerate() {
 // Settings that only change how we draw, not what we draw: no rebuild.
 const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMode',
                            'lod', 'maxPixelError', 'stitch', // [GEOMIPMAPPING]
-                           'heightScale']);                   // [GPU HEIGHTMAP] instant now
+                           'heightScale',                     // [GPU HEIGHTMAP] instant now
+                           'lodMode', 'lodDistance', 'morph']); // [CDLOD]
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {
@@ -159,13 +168,25 @@ $('randomSeed').addEventListener('click', () => {
 // [FRUSTUM CULLING] Keyboard shortcuts for the debug toggles.
 window.addEventListener('keydown', (e) => {
   if (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') return;
-  const toggle = { KeyF: 'freeze', KeyB: 'showBoxes', KeyL: 'lod', KeyC: 'stitch' }[e.code]; // [GEOMIPMAPPING] L, C
+  const toggle = { KeyF: 'freeze', KeyB: 'showBoxes', KeyL: 'lod', KeyC: 'stitch', // [GEOMIPMAPPING] L, C
+                   KeyM: 'morph' }[e.code];                                          // [CDLOD] M
   if (toggle) { $(toggle).checked = !$(toggle).checked; readParams(); }
 });
 
+// [CDLOD] Height of a point above the terrain directly below it (nearest
+// heightmap texel). CDLOD uses it as the vertical part of LOD distances.
+function heightAboveGround(p) {
+  const hf = cachedHeightfield;
+  if (!hf) return p[1];
+  const cell = params.worldSize / (hf.size - 1);
+  const clampIdx = (v) => Math.min(Math.max(Math.round((v + params.worldSize / 2) / cell), 0), hf.size - 1);
+  const ground = hf.heights[clampIdx(p[2]) * hf.size + clampIdx(p[0])] * params.heightScale;
+  return p[1] - ground;
+}
+
 // ---- Main loop ----
 let last = performance.now();
-let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0, cullMs = 0, lodMs = 0;
+let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0, selectMs = 0;
 let frozenCameraPos = null; // [GEOMIPMAPPING] LOD distances measured from here when frozen
 
 function frame(now) {
@@ -211,10 +232,14 @@ function frame(now) {
     pixelsPerRadian,
     maxPixelError: params.maxPixelError,
     stitch: params.stitch,
+    // [CDLOD]
+    lodMode: params.lodMode,
+    lodDistance: params.lodDistance,
+    lodCameraHeight: heightAboveGround(frozenCameraPos || camera.position),
+    morph: params.morph,
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
-  cullMs = cullMs * 0.9 + r.cullMs * 0.1;
-  lodMs = lodMs * 0.9 + r.lodMs * 0.1;
+  selectMs = selectMs * 0.9 + r.selectMs * 0.1;
 
   const gpu = renderer.timerExt
     ? (renderer.gpuMs === null ? '…' : renderer.gpuMs.toFixed(2) + ' ms')
@@ -225,12 +250,15 @@ function frame(now) {
     `gpu frame  ${gpu}\n` +
     `cpu frame  ${cpuMs.toFixed(2)} ms\n` +
     // [CHUNKS] + [FRUSTUM CULLING] stats
-    `chunks     ${r.visibleChunks} / ${r.totalChunks} drawn\n` +
+    // [CDLOD] In CDLOD mode these are quadtree nodes (or node quarters).
+    `${params.lodMode === 'cdlod' ? 'nodes     ' : 'chunks    '} ${r.visibleChunks}` +
+      (params.lodMode === 'cdlod' ? ' drawn\n' : ` / ${r.totalChunks} drawn\n`) +
     `draw calls ${r.drawCalls}\n` +
     `tris drawn ${r.trianglesDrawn.toLocaleString()} (${(100 * r.trianglesDrawn / totalTriangles).toFixed(1)}%)\n` +
-    `cull time  ${cullMs.toFixed(2)} ms\n` +
-    // [GEOMIPMAPPING] stats: visible chunks per level, level 0 first
-    `lod time   ${lodMs.toFixed(2)} ms\n` +
+    // [CDLOD] culling and LOD selection are one tree walk now: one timer
+    // (was "cull time" + "lod time").
+    `select     ${selectMs.toFixed(2)} ms\n` +
+    // [GEOMIPMAPPING] stats: visible chunks/nodes per level, level 0 first
     `levels     ${r.levelCounts.join(' ')}\n` +
     genStats;
   requestAnimationFrame(frame);
