@@ -33,7 +33,7 @@
   <canvas id="gl"></canvas>
 
   <div id="panel">
-    <h1>Heightfield terrain: chunks + frustum culling</h1>
+    <h1>Heightfield terrain: GeoMipMapping</h1>
 
     <label>Grid size
       <select id="size">
@@ -87,14 +87,28 @@
     <label class="check"><input id="culling" type="checkbox" checked> Frustum culling</label>
     <label class="check"><input id="freeze" type="checkbox"> Freeze culling camera <kbd>F</kbd></label>
     <label class="check"><input id="showBoxes" type="checkbox"> Show chunk boxes <kbd>B</kbd></label>
-    <label class="check"><input id="tintChunks" type="checkbox"> Tint chunks</label>
+    <!-- [GEOMIPMAPPING] tint got a third option: colour by detail level -->
+    <label>Tint
+      <select id="tintMode">
+        <option value="none">None</option>
+        <option value="chunks">Chunks</option>
+        <option value="lod">LOD level</option>
+      </select><span></span>
+    </label>
+
+    <!-- [GEOMIPMAPPING] controls -->
+    <h2>GeoMipMapping (LOD)</h2>
+    <label class="check"><input id="lod" type="checkbox" checked> Level of detail <kbd>L</kbd></label>
+    <label>Max error px <input id="maxPixelError" type="range" min="0.25" max="32" step="0.25" value="2"><output></output></label>
+    <label class="check"><input id="stitch" type="checkbox" checked> Fix cracks (stitching) <kbd>C</kbd></label>
 
     <div id="status"></div>
     <div id="stats"></div>
     <div id="help">
       Drag: look around · WASD: move · Q/E: down/up · Shift: fast · Wheel: speed<br>
       fps is capped by vsync; <b>gpu frame</b> is the real cost.<br>
-      Try: show boxes, freeze, then fly out (S, E) to see what was culled.
+      Try: show boxes, freeze, then fly out (S, E) to see what was culled.<br>
+      LOD: tint by LOD level + wireframe, freeze, fly out to see the rings.
     </div>
   </div>
 

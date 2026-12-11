@@ -10,6 +10,7 @@ export class FlyCamera {
     // [WORLD SIZE] Speed, near and far planes now depend on the world size
     // (see setWorldSize). Units are metres.
     this.worldSize = 1024;
+    this.fovY = 60 * Math.PI / 180; // [GEOMIPMAPPING] LOD selection needs the field of view too
     this.speed = 150;   // metres per second
     this.speedMultiplier = 1; // mouse wheel changes this
     this.keys = new Set();
@@ -88,7 +89,7 @@ export class FlyCamera {
     // ("z-fighting").
     const far = this.worldSize * 4;
     const near = far / 20000;
-    const proj = perspective(60 * Math.PI / 180, aspect, near, far);
+    const proj = perspective(this.fovY, aspect, near, far);
     return multiply(proj, view);
   }
 }

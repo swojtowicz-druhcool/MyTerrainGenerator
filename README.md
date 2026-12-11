@@ -25,6 +25,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 2 | `src/heightfield.js` | Sample fBm on an N×N grid → `Float32Array` of heights (0..1) |
 | 3 | `src/mesh.js` | Cut the grid into chunks: one vertex per grid point, two triangles per grid square, normals from neighbouring heights, a bounding box per chunk |
 | 4 | `src/frustum.js` | Frustum planes from the camera matrix, box-vs-frustum test |
+| 4b | `src/lod.js` | GeoMipMapping: index buffers per detail level, crack stitching, per-frame level choice |
 | 5 | `src/renderer.js` | Upload buffers, compile shaders, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -70,6 +71,38 @@ Things to try:
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
 
+## Step 2 (done): GeoMipMapping
+
+Every change is tagged **`[GEOMIPMAPPING]`**. The core is the new file
+`src/lod.js`, which opens with an explanation of the whole technique.
+
+| Where | What changed |
+|-------|--------------|
+| `src/lod.js` | **New.** `buildLodIndexBuffers` (levels × 16 crack-stitching variants), `computeLevelErrors` (metres of error per level per chunk), `selectLevels` (pixel error → level, neighbours ≤ 1 apart, stitch masks) |
+| `src/mesh.js` | Each chunk gets `errors`; the shared index buffer is now all LOD variants |
+| `src/renderer.js` | After culling: `selectLevels()`. Each chunk draws *its slice* of the index buffer: `drawElements(TRIANGLES, variant.triCount, UNSIGNED_SHORT, variant.triOffset * 2)` |
+| `src/main.js`, `camera.js`, `index.html` | Pixel-error slider, LOD/stitch toggles, LOD tint, `levels` stat, freeze also freezes LOD |
+
+How a level is chosen: for each chunk and level, `computeLevelErrors` finds the
+worst height difference (metres) between the real surface and the simplified
+one. Each frame, that error is projected to the screen:
+`pixels = error × (screenHeight / (2·tan(fov/2))) / distance`. The coarsest
+level under **Max error px** wins.
+
+Things to try:
+
+* **Tint: LOD level** + freeze (F), then fly out: rings of detail around
+  where you froze. Red = full detail, then orange, yellow, green, cyan, blue, purple.
+* Raise **Max error px** to 16, then press **C** to turn stitching off: sky-coloured
+  cracks appear along chunk edges. Turn it back on and they're gone.
+* Watch `tris drawn`: a few % of the full mesh, with very little visible difference at 1–2 px.
+* Fly forward slowly with a high pixel error and you'll see **popping**: chunks
+  switching level all at once. Fixing that with geomorphing is the main idea
+  in CDLOD (step 4).
+* `lod.js` was checked with a test: for every chunk size, level and all 16
+  stitching variants, no flipped triangles, no gaps/overlaps, no T-junctions,
+  and stitched edges use only the coarse neighbour's vertices.
+
 ## World size
 
 Every change is tagged **`[WORLD SIZE]`**. Units are metres. The world size
@@ -101,7 +134,7 @@ Recommended order:
    Split the terrain into tiles (e.g. 64×64 quads each), give each a bounding
    box, and skip tiles outside the camera's view. It's simple, it doubles or triples
    speed right away, and it's the foundation every LOD scheme below is built on.
-2. **GeoMipMapping** (de Boer, 2000). Each chunk keeps several versions at
+2. ✅ **GeoMipMapping** (de Boer, 2000). Each chunk keeps several versions at
    lower resolution (every 2nd, 4th, 8th vertex…) and picks one by distance. You
    have to deal with **cracks** where neighbours differ, using edge stitching or skirts.
    Not outdated: it's still a clear, practical technique and a great lesson.

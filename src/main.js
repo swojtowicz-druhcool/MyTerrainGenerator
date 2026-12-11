@@ -21,6 +21,7 @@ const camera = new FlyCamera(canvas);
 const $ = (id) => document.getElementById(id);
 const params = {};
 let genStats = '';
+let totalTriangles = 1; // [GEOMIPMAPPING] full-detail count, for the "% drawn" stat
 let busy = false, pending = false;
 
 // [FRUSTUM CULLING] When "freeze" is on, culling keeps using the camera
@@ -46,7 +47,11 @@ function readParams() {
   params.chunkQuads = parseInt($('chunkQuads').value, 10);
   params.culling = $('culling').checked;
   params.showBoxes = $('showBoxes').checked;
-  params.tintChunks = $('tintChunks').checked;
+  params.tintMode = $('tintMode').value; // [GEOMIPMAPPING] was the tintChunks checkbox
+  // [GEOMIPMAPPING] options
+  params.lod = $('lod').checked;
+  params.maxPixelError = parseFloat($('maxPixelError').value);
+  params.stitch = $('stitch').checked;
 
   // Show slider values next to the sliders.
   for (const input of document.querySelectorAll('#panel input[type=range]')) {
@@ -84,6 +89,7 @@ async function regenerate() {
     const t3 = performance.now();
 
     camera.setWorldSize(params.worldSize); // [WORLD SIZE]
+    totalTriangles = terrain.triangleCount;
 
     const n = terrain.chunkQuads + 1;
     const gpuBytes = terrain.chunks.length * n * n * 6 * 4 + terrain.triangleIndices.byteLength;
@@ -107,7 +113,8 @@ async function regenerate() {
 }
 
 // Settings that only change how we draw, not what we draw: no rebuild.
-const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintChunks']);
+const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMode',
+                           'lod', 'maxPixelError', 'stitch']); // [GEOMIPMAPPING] last 3
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {
@@ -131,13 +138,14 @@ $('randomSeed').addEventListener('click', () => {
 // [FRUSTUM CULLING] Keyboard shortcuts for the debug toggles.
 window.addEventListener('keydown', (e) => {
   if (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') return;
-  const toggle = { KeyF: 'freeze', KeyB: 'showBoxes' }[e.code];
+  const toggle = { KeyF: 'freeze', KeyB: 'showBoxes', KeyL: 'lod', KeyC: 'stitch' }[e.code]; // [GEOMIPMAPPING] L, C
   if (toggle) { $(toggle).checked = !$(toggle).checked; readParams(); }
 });
 
 // ---- Main loop ----
 let last = performance.now();
-let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0, cullMs = 0;
+let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0, cullMs = 0, lodMs = 0;
+let frozenCameraPos = null; // [GEOMIPMAPPING] LOD distances measured from here when frozen
 
 function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.1);
@@ -155,6 +163,15 @@ function frame(now) {
   const freeze = $('freeze').checked;
   if (freeze && !frozenCullViewProj) frozenCullViewProj = viewProj;
   if (!freeze) frozenCullViewProj = null;
+  // [GEOMIPMAPPING] Freeze also freezes LOD selection, so you can fly out and
+  // see the detail rings around the spot where you froze.
+  if (freeze && !frozenCameraPos) frozenCameraPos = [...camera.position];
+  if (!freeze) frozenCameraPos = null;
+
+  // [GEOMIPMAPPING] Something h metres tall at distance d covers about
+  // h * pixelsPerRadian / d pixels on screen (for small angles), where
+  // pixelsPerRadian = screen height in pixels / (2 * tan(fov / 2)).
+  const pixelsPerRadian = renderer.gl.canvas.height / (2 * Math.tan(camera.fovY / 2));
 
   const r = renderer.render({
     viewProj,
@@ -164,12 +181,19 @@ function frame(now) {
     worldSize: camera.worldSize, // [WORLD SIZE] for fog
     drawMode: params.drawMode,
     culling: params.culling,
-    tintChunks: params.tintChunks,
+    tintMode: params.tintMode,
     showBoxes: params.showBoxes,
     showFrustum: !!frozenCullViewProj,
+    // [GEOMIPMAPPING]
+    lod: params.lod,
+    lodCameraPos: frozenCameraPos || camera.position,
+    pixelsPerRadian,
+    maxPixelError: params.maxPixelError,
+    stitch: params.stitch,
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
   cullMs = cullMs * 0.9 + r.cullMs * 0.1;
+  lodMs = lodMs * 0.9 + r.lodMs * 0.1;
 
   const gpu = renderer.timerExt
     ? (renderer.gpuMs === null ? '…' : renderer.gpuMs.toFixed(2) + ' ms')
@@ -182,8 +206,11 @@ function frame(now) {
     // [CHUNKS] + [FRUSTUM CULLING] stats
     `chunks     ${r.visibleChunks} / ${r.totalChunks} drawn\n` +
     `draw calls ${r.drawCalls}\n` +
-    `tris drawn ${r.trianglesDrawn.toLocaleString()} (${(100 * r.visibleChunks / Math.max(r.totalChunks, 1)).toFixed(0)}%)\n` +
+    `tris drawn ${r.trianglesDrawn.toLocaleString()} (${(100 * r.trianglesDrawn / totalTriangles).toFixed(1)}%)\n` +
     `cull time  ${cullMs.toFixed(2)} ms\n` +
+    // [GEOMIPMAPPING] stats: visible chunks per level, level 0 first
+    `lod time   ${lodMs.toFixed(2)} ms\n` +
+    `levels     ${r.levelCounts.join(' ')}\n` +
     genStats;
   requestAnimationFrame(frame);
 }

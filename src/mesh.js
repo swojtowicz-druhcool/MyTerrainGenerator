@@ -1,5 +1,7 @@
 // Turn a heightfield into triangles.
 //
+import { buildLodIndexBuffers, computeLevelErrors } from './lod.js'; // [GEOMIPMAPPING]
+
 // Every grid point becomes one vertex. Every grid square ("quad") between
 // four neighbouring vertices becomes two triangles:
 //
@@ -36,6 +38,15 @@
 //
 //   That shared, per-chunk index buffer is exactly what GeoMipMapping
 //   builds on next: it adds a few more of them, one per level of detail.
+// =============================================================================
+// [GEOMIPMAPPING] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: one shared index buffer (full detail) for all chunks.
+// NOW: the shared index buffers come from lod.js: every detail level x 16
+//   crack-stitching variants, all in one array. Each chunk also gets
+//   `errors`: how far off (in metres) each level is for THIS chunk. A flat
+//   chunk can go coarse early; a rugged one has to stay detailed.
+//   The vertex data is unchanged: coarse levels just skip vertices.
 // =============================================================================
 
 export function buildChunkedTerrain(heightfield, worldSize, heightScale, chunkQuads) {
@@ -95,27 +106,41 @@ export function buildChunkedTerrain(heightfield, worldSize, heightScale, chunkQu
       // [CHUNKS] Axis-aligned bounding box: the smallest box containing every
       // vertex of the chunk. Culling tests this box instead of the triangles
       // inside: 1 cheap test instead of thousands of triangles.
+      // [GEOMIPMAPPING] Geometric error of each detail level for this chunk.
+      const errors = computeLevelErrors((lx, lz) => H(cx * C + lx, cz * C + lz), C);
+
       chunks.push({
         cx, cz,
         vertexData,
+        errors, // [GEOMIPMAPPING]
         min: [cx * C * cell - half, minY, cz * C * cell - half],
         max: [(cx + 1) * C * cell - half, maxY, (cz + 1) * C * cell - half],
       });
     }
   }
 
+  // [GEOMIPMAPPING] BEFORE: triangleIndices/lineIndices were one full-detail
+  // grid (buildGridTriangleIndices / buildGridLineIndices below, now unused
+  // but kept for comparison). NOW: all levels and stitching variants.
+  const lod = buildLodIndexBuffers(C);
+
   return {
     chunks,
     chunkQuads: C,
     chunksPerSide,
     // [CHUNKS] Shared by all chunks:
-    triangleIndices: buildGridTriangleIndices(n),
-    lineIndices: buildGridLineIndices(n),
+    triangleIndices: lod.triangleIndices,
+    lineIndices: lod.lineIndices,
+    lod, // [GEOMIPMAPPING] levelCount + where each variant lives in those arrays
     trianglesPerChunk: C * C * 2,
     vertexCount: chunks.length * n * n,
     triangleCount: (size - 1) * (size - 1) * 2,
   };
 }
+
+// [GEOMIPMAPPING] The two functions below are no longer called: lod.js builds
+// the same grid (level 0, no stitching) plus all the coarser variants.
+// Kept so you can compare with buildLodIndexBuffers().
 
 // Triangle indices for an n x n grid of vertices: 2 triangles x 3 indices per quad.
 // [CHUNKS] Was Uint32 over the whole terrain; now Uint16 over one chunk.

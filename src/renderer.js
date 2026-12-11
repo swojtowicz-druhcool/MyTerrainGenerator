@@ -20,6 +20,19 @@
 //   the frozen frustum, so you can SEE culling happen.
 // =============================================================================
 //
+// =============================================================================
+// [GEOMIPMAPPING] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: every visible chunk drew the same full-detail index buffer:
+//     gl.drawElements(gl.TRIANGLES, allIndices, gl.UNSIGNED_SHORT, 0)
+// NOW: after culling, selectLevels() (lod.js) picks a detail level and a
+//   crack-stitching variant per chunk, and each chunk draws just ITS slice of
+//   the big shared index buffer:
+//     gl.drawElements(gl.TRIANGLES, variant.triCount, gl.UNSIGNED_SHORT, variant.triOffset * 2)
+//   The last argument is a BYTE offset into the index buffer (2 bytes per
+//   Uint16 index). Vertex buffers and shaders are unchanged.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -30,6 +43,7 @@
 
 import { extractFrustumPlanes, boxInFrustum } from './frustum.js'; // [FRUSTUM CULLING]
 import { invert, transformPoint } from './math.js';
+import { selectLevels } from './lod.js'; // [GEOMIPMAPPING]
 
 const VERTEX_SHADER = `#version 300 es
 layout(location = 0) in vec3 aPosition;
@@ -87,7 +101,9 @@ void main() {
   albedo = mix(albedo, rock, smoothstep(0.25, 0.45, slope)); // steep = rock
 
   // [CHUNKS] Debug tint so you can see where one chunk ends and the next starts.
-  if (uChunkTint != vec3(0.0)) albedo = mix(albedo, uChunkTint, 0.45);
+  // [GEOMIPMAPPING] Stronger tint, and no fog with a debug tint, so the
+  // colours stay readable when you fly far out to inspect the LOD rings.
+  if (uChunkTint != vec3(0.0)) albedo = mix(albedo, uChunkTint, 0.6);
 
   // --- Simple lighting: Lambert diffuse + sky ambient ---
   float diffuse = max(dot(n, uSunDir), 0.0);
@@ -96,6 +112,7 @@ void main() {
   // --- Distance fog ---
   float dist = length(vWorldPos - uCameraPos);
   float fog = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+  if (uChunkTint != vec3(0.0)) fog = 0.0; // [GEOMIPMAPPING] debug views: no fog
   outColor = vec4(mix(lit, uFogColor, fog), 1.0);
 }
 `;
@@ -161,8 +178,6 @@ export class TerrainRenderer {
     this.chunks = [];
     this.triangleIndexBuffer = gl.createBuffer();
     this.lineIndexBuffer = gl.createBuffer();
-    this.triangleIndexCount = 0;
-    this.lineIndexCount = 0;
 
     // [FRUSTUM CULLING] Debug lines: one dynamic buffer refilled every frame.
     this.lineProgram = createProgram(gl, LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER);
@@ -205,8 +220,10 @@ export class TerrainRenderer {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.lineIndexBuffer);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, terrain.lineIndices, gl.STATIC_DRAW);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
-    this.triangleIndexCount = terrain.triangleIndices.length;
-    this.lineIndexCount = terrain.lineIndices.length;
+    // [GEOMIPMAPPING] Index COUNTS are no longer the whole buffer: each
+    // chunk draws one variant (offset + count) out of it. Remember the table.
+    this.lod = terrain.lod;
+    this.chunksPerSide = terrain.chunksPerSide;
 
     // [CHUNKS] One vertex buffer + one VAO per chunk. This is the same setup
     // the brute-force version did once, now done once per chunk.
@@ -228,6 +245,8 @@ export class TerrainRenderer {
       this.chunks.push({
         vao, vbo, min: chunk.min, max: chunk.max,
         tint: debugTint(chunk.cx, chunk.cz),
+        errors: chunk.errors,      // [GEOMIPMAPPING] metres of error per level
+        level: 0, stitchMask: 0,   // [GEOMIPMAPPING] chosen every frame
       });
     }
     this.checkOutOfMemory();
@@ -269,8 +288,18 @@ export class TerrainRenderer {
   // cullViewProj: the camera whose frustum decides what's visible. Normally
   //               the same; different when "freeze culling" is on.
   // Returns stats about what was drawn.
+  //
+  // [GEOMIPMAPPING] new options:
+  //   lod:             false = everything at level 0 (like before)
+  //   lodCameraPos:    where distances are measured from (frozen camera when
+  //                    "freeze" is on, so you can fly out and look at the rings)
+  //   pixelsPerRadian: converts "metres of error at distance d" into pixels
+  //   maxPixelError:   how much error (in pixels) is acceptable
+  //   stitch:          false = don't fix cracks (to see them)
+  //   tintMode:        'none' | 'chunks' | 'lod'
   render({ viewProj, cullViewProj, cameraPos, heightScale, worldSize, drawMode,
-           culling, tintChunks, showBoxes, showFrustum }) {
+           culling, tintMode, showBoxes, showFrustum,
+           lod, lodCameraPos, pixelsPerRadian, maxPixelError, stitch }) {
     const gl = this.gl;
     const fog = [0.62, 0.74, 0.86];
 
@@ -297,6 +326,19 @@ export class TerrainRenderer {
     }
     const cullMs = performance.now() - cullStart;
 
+    // =========================================================================
+    // [GEOMIPMAPPING] Choose a level + stitching variant for every chunk.
+    // (All chunks, not only visible ones: a culled chunk's level still
+    // decides how its visible neighbour stitches its edge.)
+    // =========================================================================
+    const lodStart = performance.now();
+    if (lod) {
+      selectLevels(this.chunks, this.chunksPerSide, lodCameraPos, pixelsPerRadian, maxPixelError, stitch);
+    } else {
+      for (const chunk of this.chunks) { chunk.level = 0; chunk.stitchMask = 0; }
+    }
+    const lodMs = performance.now() - lodStart;
+
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.uniforms.uViewProj, false, viewProj);
     gl.uniform3fv(this.uniforms.uCameraPos, cameraPos);
@@ -309,6 +351,14 @@ export class TerrainRenderer {
     gl.uniform1f(this.uniforms.uFogDensity, 1.0 / worldSize);
 
     let drawCalls = 0;
+
+    // [GEOMIPMAPPING] Stats: triangles and chunks per level actually drawn.
+    let trianglesDrawn = 0;
+    const levelCounts = new Array(this.lod ? this.lod.levelCount : 0).fill(0);
+    for (const chunk of visible) {
+      trianglesDrawn += this.lod.variants[chunk.level][chunk.stitchMask].triCount / 3;
+      levelCounts[chunk.level]++;
+    }
 
     if (drawMode === 'solid' || drawMode === 'both') {
       // Push filled triangles slightly back in depth so the wireframe
@@ -324,15 +374,23 @@ export class TerrainRenderer {
       //          NOW:    one gl.drawElements() per VISIBLE chunk.
       // =======================================================================
       for (const chunk of visible) {
-        gl.uniform3fv(this.uniforms.uChunkTint, tintChunks ? chunk.tint : NO_TINT);
+        const tint = tintMode === 'chunks' ? chunk.tint
+                   : tintMode === 'lod' ? LOD_COLORS[chunk.level % LOD_COLORS.length] // [GEOMIPMAPPING]
+                   : NO_TINT;
+        gl.uniform3fv(this.uniforms.uChunkTint, tint);
         gl.bindVertexArray(chunk.vao);                                   // this chunk's vertices
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.triangleIndexBuffer); // shared indices
 
+        // [GEOMIPMAPPING] Which slice of the shared index buffer to draw.
+        const variant = this.lod.variants[chunk.level][chunk.stitchMask];
+
         // ======================================================
         //  THIS is the line that draws the terrain's triangles,
-        //  now once per chunk. Uint16 indices (UNSIGNED_SHORT).
+        //  once per chunk. Uint16 indices (UNSIGNED_SHORT).
+        //  [GEOMIPMAPPING] BEFORE: (..., allIndices, ..., 0)
+        //                  NOW:    (..., variant count, ..., variant byte offset)
         // ======================================================
-        gl.drawElements(gl.TRIANGLES, this.triangleIndexCount, gl.UNSIGNED_SHORT, 0);
+        gl.drawElements(gl.TRIANGLES, variant.triCount, gl.UNSIGNED_SHORT, variant.triOffset * 2);
         drawCalls++;
       }
 
@@ -345,7 +403,9 @@ export class TerrainRenderer {
       for (const chunk of visible) {
         gl.bindVertexArray(chunk.vao);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.lineIndexBuffer);
-        gl.drawElements(gl.LINES, this.lineIndexCount, gl.UNSIGNED_SHORT, 0);
+        // [GEOMIPMAPPING] Same idea: this chunk's variant of the line indices.
+        const variant = this.lod.variants[chunk.level][chunk.stitchMask];
+        gl.drawElements(gl.LINES, variant.lineCount, gl.UNSIGNED_SHORT, variant.lineOffset * 2);
         drawCalls++;
       }
     }
@@ -367,8 +427,10 @@ export class TerrainRenderer {
       totalChunks: this.chunks.length,
       visibleChunks: visible.length,
       drawCalls,
-      trianglesDrawn: visible.length * (this.triangleIndexCount / 3),
+      trianglesDrawn,  // [GEOMIPMAPPING] now depends on each chunk's level
+      levelCounts,     // [GEOMIPMAPPING] how many visible chunks at each level
       cullMs,
+      lodMs,           // [GEOMIPMAPPING]
     };
   }
 
@@ -424,6 +486,11 @@ export class TerrainRenderer {
 }
 
 const NO_TINT = [0, 0, 0];
+
+// [GEOMIPMAPPING] Debug tint per detail level: red = most detailed, then
+// orange, yellow, green, cyan, blue, purple, white.
+const LOD_COLORS = [[0.95, 0.2, 0.2], [0.95, 0.55, 0.15], [0.95, 0.9, 0.2], [0.3, 0.85, 0.3],
+                    [0.2, 0.85, 0.85], [0.25, 0.4, 0.95], [0.65, 0.3, 0.9], [1, 1, 1]];
 
 // [CHUNKS] A checkerboard of distinct debug colours, so neighbours differ.
 function debugTint(cx, cz) {
