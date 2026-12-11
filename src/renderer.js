@@ -198,7 +198,7 @@ uniform float uDetailAmplitude;   // metres, octave 0 (0 = no detail)
 uniform int uDetailOctaves;       // how many octaves the geometry gets
 uniform vec2 uDetailFade[${MAX_DETAIL_OCTAVES}];   // per octave: (start, end) LOD distance of its fade-out
 // [WATER] (used when compiled as the water shader, see WATER_VERTEX_SHADER)
-uniform highp sampler2D uWaterMap; // R32F water surface, 0..1 units (water.js)
+uniform highp sampler2D uWaterMap; // water surface (R), 0..1 units (water.js); [WATER FIX 2] now RG32F
 uniform float uWaterScale;         // water-map texels per heightmap texel
 uniform float uSeaLevel;           // 0..1 units
 
@@ -622,6 +622,15 @@ void main() {
 //     The "sky" is a simple gradient + a sharp sun glint, which the shadow
 //     map switches off where mountains block the sun.
 //   - FOAM where the water gets very shallow, along the shores.
+//
+// [WATER FIX 2] BEFORE: the waves were added to a FLAT surface normal
+//   (0, 1, 0), everywhere. Where a river drops steeply (from one lake down
+//   to the next, or down a mountainside) the water surface is a TILTED
+//   sheet, but it was shaded like a flat mirror-lake: it looked like a wall
+//   of glass standing up out of the water.
+// NOW: the surface's real slope comes from the water map (its gradient).
+//   The normal tilts with it, and STEEP water turns into white water
+//   (rapids, falls): foamy, opaque, rough, flowing downhill.
 // =============================================================================
 const WATER_VERTEX_SHADER = VERTEX_SHADER.replace('#version 300 es', '#version 300 es\n#define WATER');
 
@@ -644,6 +653,9 @@ uniform float uHeightScale;
 uniform bool uShadows;               // [SHADOWS] no sun glint in shadow
 uniform sampler2D uShadowMap;
 uniform float uShadowScale;
+uniform highp sampler2D uWaterMap;   // [WATER FIX 2] the surface, for its slope
+uniform float uWaterScale;
+uniform float uSeaLevel;
 ${ATMOSPHERE_GLSL} // [ATMOSPHERE]
 ${DETAIL_GLSL}
 
@@ -660,8 +672,38 @@ float terrainHeight(vec2 t) {        // bilinear heightmap, metres
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y) * uHeightScale;
 }
 
+// [WATER FIX 2] Water level in metres at water-map coordinates w, bilinear.
+// channel 0 = the surface (like the vertex shader), 1 = the slope map
+// (dry land = the nearest water's level, see water.js).
+float waterLevel(vec2 w, int channel) {
+  ivec2 i = ivec2(floor(w));
+  vec2 f = w - floor(w);
+  ivec2 hi = ivec2(textureSize(uWaterMap, 0) - 1);
+  float a = texelFetch(uWaterMap, clamp(i, ivec2(0), hi), 0)[channel];
+  float b = texelFetch(uWaterMap, clamp(i + ivec2(1, 0), ivec2(0), hi), 0)[channel];
+  float c = texelFetch(uWaterMap, clamp(i + ivec2(0, 1), ivec2(0), hi), 0)[channel];
+  float d = texelFetch(uWaterMap, clamp(i + ivec2(1, 1), ivec2(0), hi), 0)[channel];
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y) * uHeightScale;
+}
+
 void main() {
   vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
+
+  // [WATER FIX 2] The surface's slope (rise per metre, x and z): central
+  // differences one water-map cell apart. Then "steepness" -> rapids:
+  // none below ~8 degrees, all white water above ~27 degrees.
+  vec2 grad = vec2(0.0);
+  if (uWaterScale > 0.0) {
+    vec2 w = texel * uWaterScale;
+    float cellMetres = uCellSize / uWaterScale;
+    grad = vec2(waterLevel(w + vec2(1.0, 0.0), 1) - waterLevel(w - vec2(1.0, 0.0), 1),
+                waterLevel(w + vec2(0.0, 1.0), 1) - waterLevel(w - vec2(0.0, 1.0), 1)) / (2.0 * cellMetres);
+    // The sea is flat: where it's higher than the map's water, no slope.
+    if (waterLevel(w, 0) < uSeaLevel * uHeightScale) grad = vec2(0.0);
+  }
+  float rapids = smoothstep(0.15, 0.5, length(grad));
+  vec2 downhill = length(grad) > 1e-4 ? -normalize(grad) : vec2(0.0);
+
   // Metres of water here. The terrain mesh (LOD, detail noise) isn't exactly
   // this bilinear heightmap, so near the shore this can be a bit off, even
   // negative. So it only sets how see-through the water is; whether water is
@@ -676,9 +718,13 @@ void main() {
   for (int i = 0; i < 3; i++) {
     float wavelength = 9.0 / pow(2.6, float(i));
     vec2 drift = uTime * vec2(0.4, 0.3) * (1.0 + float(i) * 0.6);
+    drift += uTime * downhill * rapids * 1.5 / wavelength; // [WATER FIX 2] rapids flow downhill
     float fade = 1.0 - smoothstep(0.25 * wavelength, 0.5 * wavelength, footprint);
-    slope += fade * 0.12 * gradientNoise(p / wavelength + drift + float(i) * 13.0).yz;
+    slope += fade * (0.12 + 0.35 * rapids) * gradientNoise(p / wavelength + drift + float(i) * 13.0).yz; // [WATER FIX 2] rougher
   }
+  // [WATER FIX 2] BEFORE: vec3(-slope.x, 1.0, -slope.y), a flat surface + waves.
+  // NOW the surface's own slope is added: tilted water reflects as tilted.
+  slope += grad;
   vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
 
   // --- Sunlight reaching the water ([SHADOWS] map) ---
@@ -709,6 +755,17 @@ void main() {
 
   vec3 color = mix(body, sky, fresnel);
   float alpha = opacity + (1.0 - opacity) * fresnel;    // reflection also hides the bottom
+
+  // --- [WATER FIX 2] White water where it's steep: churning foam, opaque ---
+  float fine = 1.0 - smoothstep(0.1, 0.4, footprint);  // the small swirls fade out far away
+  float churn = smoothstep(-0.3, 0.4, gradientNoise(p * 0.35 + uTime * downhill * 1.2).x
+                                    + 0.5 * fine * gradientNoise(p * 1.1 + uTime * downhill * 2.5).x);
+  float white = rapids * mix(0.55, 1.0, churn);
+  vec3 foamLight = uAtmosphere ? uSunColor * sun * max(uSunDir.y, 0.0) + skyAmbient() * 0.8
+                               : vec3(1.0, 0.95, 0.85) * sun * max(uSunDir.y, 0.0) + vec3(0.3, 0.35, 0.45);
+  color = mix(color, vec3(0.85) * foamLight, white);
+  alpha = mix(alpha, 1.0, rapids);
+  glint *= 1.0 - rapids;
 
   // --- Shore foam ---
   float shore = 1.0 - smoothstep(0.0, 0.5, depth);
@@ -1044,7 +1101,11 @@ export class TerrainRenderer {
     this.waterMap = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.waterMap);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, water.size, water.size, 0, gl.RED, gl.FLOAT, water.surface);
+    // [WATER FIX 2] BEFORE: R32F, the surface only. NOW RG32F: R = the surface
+    // (vertex shader), G = the level used for the water's SLOPE (rapids).
+    const rg = new Float32Array(water.size * water.size * 2);
+    for (let i = 0; i < water.surface.length; i++) { rg[2 * i] = water.surface[i]; rg[2 * i + 1] = water.slopeSurface[i]; }
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, water.size, water.size, 0, gl.RG, gl.FLOAT, rg);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);

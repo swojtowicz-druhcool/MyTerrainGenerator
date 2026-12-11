@@ -182,6 +182,21 @@ Getting shorelines clean took two rules (the first version had jagged,
   River levels are also capped at each bank's own height, so water can't
   float on the downhill side of a hillside river.
 
+A second fix (tagged **`[WATER FIX 2]`**) for slanted "walls" of water:
+
+* **The whole flooded area is the lake**, including its shallow margins.
+  Before, only the deeper part counted, and the drainage paths through the
+  margins carved rivers along the shore, right next to the lake.
+* **Lakes are flooded twice**: once to find the rivers, and again after the
+  channels are carved. So a lake spills exactly at the surface of the river
+  that leaves it, instead of hanging above a channel cut through its rim.
+* **Steep water is white water.** Where a river drops (from one lake to the
+  next, or down a mountain) the surface really is a tilted sheet. It was shaded
+  like a flat mirror, so it looked like a glass wall. Now the shader takes the
+  surface's slope from the water map (a second channel, where dry land holds
+  the *nearest* water's level, so shores stay flat), tilts the normal with it,
+  and turns steep water into foamy rapids flowing downhill.
+
 The fragment shader does:
 
 * **depth** = surface minus the heightmap below, so shallow water is clear and

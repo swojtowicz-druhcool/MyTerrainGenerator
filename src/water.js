@@ -94,19 +94,47 @@ function resample(src, srcSize, dstSize) {
 
 const NEIGHBOURS = [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]];
 
-// heightfield: {size, heights 0..1}. Returns
-//   heights  the heightfield with river channels carved (new array)
-//   water    {size, surface (Float32Array, 0..1 units)} for the renderer
-//   stats
-export function buildWater(heightfield, options = {}) {
-  const o = { ...WATER_DEFAULTS, ...options };
-  const { size, heights } = heightfield;
-  const W = Math.min(o.resolution, size);
-  const terrain = resample(heights, size, W);
+// Which cells are LAKES, given a flood: every connected region of flooded
+// cells (filled above the ground) that's big enough and deep enough.
+// [WATER FIX 2] BEFORE: only cells flooded deeper than lakeMinDepth were
+// lake, and the shallow margins were not. But the flood's drainage paths
+// run THROUGH those margins, so rivers got carved along the lake shores,
+// right next to the water: steps and slanted sheets of water everywhere.
+// NOW the whole flooded region is the lake; depth only decides if it's kept.
+function findLakes(filled, base, W, o) {
   const cells = W * W;
+  const flooded = new Uint8Array(cells);
+  for (let i = 0; i < cells; i++) flooded[i] = filled[i] > base[i] ? 1 : 0;
+  const isLake = new Uint8Array(cells);
+  const seen = new Uint8Array(cells), stack = [], members = [];
+  for (let start = 0; start < cells; start++) {
+    if (!flooded[start] || seen[start]) continue;
+    members.length = 0; stack.push(start); seen[start] = 1;
+    let deepest = 0;
+    while (stack.length) {
+      const c = stack.pop(); members.push(c);
+      deepest = Math.max(deepest, filled[c] - base[c]);
+      const cx = c % W, cz = (c / W) | 0;
+      for (const [dx, dz] of NEIGHBOURS) {
+        const nx = cx + dx, nz = cz + dz;
+        if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
+        const n = nz * W + nx;
+        if (flooded[n] && !seen[n]) { seen[n] = 1; stack.push(n); }
+      }
+    }
+    // Too small = a puddle, too shallow = damp ground: dropped.
+    if (members.length >= o.lakeMinArea * cells && deepest > o.lakeMinDepth) for (const c of members) isLake[c] = 1;
+  }
+  return isLake;
+}
 
-  // ---- (1) Priority-flood ---------------------------------------------------
-  const filled = Float32Array.from(terrain);
+// Priority-flood (see the top of the file) of the heights h on a W x W grid.
+// filled: h with every hollow filled to its spill level; receiver: where
+// each cell drains (-1 = off the map); order: cells from lowest to highest.
+// [WATER FIX 2] A function now: buildWater floods twice.
+function priorityFlood(h, W) {
+  const cells = W * W;
+  const filled = Float32Array.from(h);
   const receiver = new Int32Array(cells).fill(-1);   // -1 = drains off the map
   const order = new Int32Array(cells);                // flood order, low to high
   const closed = new Uint8Array(cells);
@@ -133,6 +161,25 @@ export function buildWater(heightfield, options = {}) {
       heap.push(n);
     }
   }
+  return { filled, receiver, order };
+}
+
+// heightfield: {size, heights 0..1}. Returns
+//   heights  the heightfield with river channels carved (new array)
+//   water    {size, surface (Float32Array, 0..1 units)} for the renderer
+//   stats
+export function buildWater(heightfield, options = {}) {
+  const o = { ...WATER_DEFAULTS, ...options };
+  const { size, heights } = heightfield;
+  const W = Math.min(o.resolution, size);
+  const terrain = resample(heights, size, W);
+  const cells = W * W;
+
+  // ---- (1) Priority-flood ---------------------------------------------------
+  const first = priorityFlood(terrain, W);
+  const { receiver, order } = first;
+  // Lakes of the uncarved terrain: no rivers are made inside them.
+  const firstLakes = o.lakes ? findLakes(first.filled, terrain, W, o) : new Uint8Array(cells);
 
   // ---- (2) Flow accumulation ----------------------------------------------
   // Every cell gets 1 unit of rain; from the highest (flooded last) down,
@@ -143,43 +190,25 @@ export function buildWater(heightfield, options = {}) {
     if (receiver[c] >= 0) flow[receiver[c]] += flow[c];
   }
 
-  // ---- (3) Water surface, lakes, river channels --------------------------------
+  // ---- (3) River channels ------------------------------------------------------
   const DRY = -1e9, LOW = -2e9;                       // markers: not water (yet) / below nearby water
   const surface = new Float32Array(cells).fill(DRY);
   const carve = new Float32Array(cells);
+  const riverSurface = new Float32Array(cells).fill(DRY);
   const nearest = new Float32Array(cells).fill(Infinity); // distance to the river cell that set the level
   let lakeCells = 0, riverCells = 0;
 
-  // A cell is "lake" if the flood filled it deep enough. Then group lake
-  // cells into separate lakes (flood fill over neighbours) and drop the tiny
-  // ones: every little pit in the noise would otherwise become a puddle.
-  const isLake = new Uint8Array(cells);
-  if (o.lakes) {
-    for (let i = 0; i < cells; i++) isLake[i] = filled[i] - terrain[i] > o.lakeMinDepth ? 1 : 0;
-    const seen = new Uint8Array(cells), stack = [], members = [];
-    for (let start = 0; start < cells; start++) {
-      if (!isLake[start] || seen[start]) continue;
-      members.length = 0; stack.push(start); seen[start] = 1;
-      while (stack.length) {
-        const c = stack.pop(); members.push(c);
-        const cx = c % W, cz = (c / W) | 0;
-        for (const [dx, dz] of NEIGHBOURS) {
-          const nx = cx + dx, nz = cz + dz;
-          if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
-          const n = nz * W + nx;
-          if (isLake[n] && !seen[n]) { seen[n] = 1; stack.push(n); }
-        }
-      }
-      const keep = members.length >= o.lakeMinArea * cells;
-      for (const c of members) {
-        if (keep) { surface[c] = filled[c]; lakeCells++; } else isLake[c] = 0;
-      }
-    }
-  }
-
+  // [WATER FIX 2] BEFORE: rivers were only made OUTSIDE lakes, and the lake
+  // levels came from the flood of the UNCARVED terrain. But a big river
+  // leaving a lake carves a channel up to 8 cells wide, right through the
+  // lake's rim: the rim ended up lower than the lake, and the lake hung in
+  // the air above the breach, a slanted "wall" of water down to the river.
+  // NOW: the channels are carved first, and the final lakes come from a
+  // SECOND flood, of the carved terrain with the river water in it (step 3b).
+  // A lake then spills exactly at the surface of the river that leaves it.
   const threshold = o.riverThreshold * cells;          // in cells of land drained
   for (let c = 0; c < cells; c++) {
-    if (flow[c] < threshold || isLake[c]) continue;   // in a lake: the lake covers it
+    if (flow[c] < threshold || firstLakes[c]) continue; // in a lake: the lake covers it
     riverCells++;
     // Bigger rivers: wider (radius in cells) and deeper.
     const strength = Math.sqrt(flow[c] / threshold);   // 1 at the threshold
@@ -200,13 +229,25 @@ export function buildWater(heightfield, options = {}) {
         // ... and never above this cell's own (uncarved) ground: on a
         // hillside, the downhill bank is lower than the river, and water
         // there would float in the air.
-        if (d < nearest[n] && !isLake[n]) {
+        if (d < nearest[n]) {
           nearest[n] = d;
-          surface[n] = Math.min(level, terrain[n] - depth * 0.05);
+          riverSurface[n] = Math.min(level, terrain[n] - depth * 0.05);
         }
       }
     }
   }
+
+  // ---- (3b) Lakes: flood the CARVED terrain, rivers included --------------------
+  // [WATER FIX 2] "base" = the carved ground, or the river surface where
+  // there's a river. Hollows of THAT fill up to where they spill.
+  const base = new Float32Array(cells);
+  for (let i = 0; i < cells; i++) base[i] = Math.max(terrain[i] - carve[i], riverSurface[i]);
+  const { filled } = priorityFlood(base, W);
+
+  const isLake = o.lakes ? findLakes(filled, base, W, o) : new Uint8Array(cells);
+  for (let i = 0; i < cells; i++) if (isLake[i]) { surface[i] = filled[i]; lakeCells++; }
+  // Rivers wherever there's no lake on top of them.
+  for (let i = 0; i < cells; i++) if (!isLake[i] && riverSurface[i] !== DRY) surface[i] = riverSurface[i];
 
   // ---- (4) Carve the channels into the FULL heightfield --------------------------
   const carveFull = resample(carve, W, size);
@@ -268,9 +309,33 @@ export function buildWater(heightfield, options = {}) {
     if (surface[i] === DRY || surface[i] === LOW) surface[i] = lowestGround[i] - 0.02;
   }
 
+  // ---- (6) [WATER FIX 2] A second map, only for the SLOPE of the water ----------
+  // The shader turns steep water into rapids. It can't take the slope of
+  // "surface": next to every lake, the dry cells are far below the lake
+  // (to stay hidden), so every shore would look like a waterfall. Here dry
+  // cells get the level of the NEAREST real water instead (breadth-first
+  // again, now over everything): flat around lakes, sloped only where real
+  // water really goes downhill.
+  const slopeSurface = new Float32Array(cells).fill(DRY);
+  head = 0; tail = 0;
+  for (let i = 0; i < cells; i++) if (wet[i]) { slopeSurface[i] = surface[i]; queue[tail++] = i; }
+  while (head < tail) {
+    const c = queue[head++];
+    const cx = c % W, cz = (c / W) | 0;
+    for (const [dx, dz] of NEIGHBOURS) {
+      const nx = cx + dx, nz = cz + dz;
+      if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
+      const n = nz * W + nx;
+      if (slopeSurface[n] !== DRY) continue;
+      slopeSurface[n] = slopeSurface[c];
+      queue[tail++] = n;
+    }
+  }
+  if (tail === 0) slopeSurface.fill(0);                // no water at all
+
   return {
     heights: out,
-    water: { size: W, surface, wet },  // wet: real water (for the node bounds)
+    water: { size: W, surface, wet, slopeSurface }, // [WATER FIX 2] slopeSurface  // wet: real water (for the node bounds)
     stats: { lakeCells, riverCells, resolution: W },
   };
 }
