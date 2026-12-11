@@ -34,7 +34,7 @@
   <canvas id="gl"></canvas>
 
   <div id="panel">
-    <h1>Heightfield terrain: CDLOD + textures</h1>
+    <h1>Heightfield terrain: CDLOD + shadows</h1>
 
     <label>Grid size
       <select id="size">
@@ -140,6 +140,13 @@
     <label class="check"><input id="triplanar" type="checkbox" checked> Triplanar (cliffs)</label>
     <label class="check"><input id="heightBlend" type="checkbox" checked> Height blending</label>
 
+    <!-- [SHADOWS] sun direction + shadow map -->
+    <h2>Sun &amp; shadows</h2>
+    <label class="check"><input id="shadows" type="checkbox" checked> Shadows <kbd>H</kbd></label>
+    <label>Sun elevation (°) <input id="sunElevation" type="range" min="1" max="90" step="0.5" value="20"><output></output></label>
+    <label>Sun azimuth (°) <input id="sunAzimuth" type="range" min="0" max="360" step="1" value="31"><output></output></label>
+    <label>Softness <input id="shadowSoftness" type="range" min="0.002" max="0.1" step="0.002" value="0.02"><output></output></label>
+
     <div id="status"></div>
     <div id="stats"></div>
     <div id="help">
@@ -150,7 +157,8 @@
       CDLOD: turn off morphing (M) and fly slowly to see popping return.<br>
       Normal map: wireframe + fly high, toggle N: coarse triangles, full-detail lighting.<br>
       Detail: 16 km world, fly low (Q), toggle G; wireframe shows the extra levels.<br>
-      Splatting: fly close to a cliff, toggle Triplanar; Tint: Materials shows the weights.
+      Splatting: fly close to a cliff, toggle Triplanar; Tint: Materials shows the weights.<br>
+      Shadows: drag Sun elevation down to 3° for long evening shadows.
     </div>
   </div>
 

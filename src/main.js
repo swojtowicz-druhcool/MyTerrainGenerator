@@ -91,6 +91,11 @@ function readParams() {
   params.texScale = parseFloat($('texScale').value);
   params.triplanar = $('triplanar').checked;
   params.heightBlend = $('heightBlend').checked;
+  // [SHADOWS]
+  params.shadows = $('shadows').checked;
+  params.sunElevation = parseFloat($('sunElevation').value);
+  params.sunAzimuth = parseFloat($('sunAzimuth').value);
+  params.shadowSoftness = parseFloat($('shadowSoftness').value);
   // Grey out the controls that don't apply to the current LOD mode.
   for (const el of document.querySelectorAll('[data-mode]')) {
     el.classList.toggle('inactive', el.dataset.mode !== params.lodMode);
@@ -186,7 +191,8 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'lodMode', 'lodDistance', 'morph', // [CDLOD]
                            'normalMap',                       // [NORMAL MAP]
                            'detail', 'detailLevels', 'detailStrength', // [DETAIL NOISE]
-                           'splat', 'texScale', 'triplanar', 'heightBlend']); // [TEXTURE SPLATTING]
+                           'splat', 'texScale', 'triplanar', 'heightBlend', // [TEXTURE SPLATTING]
+                           'shadows', 'sunElevation', 'sunAzimuth', 'shadowSoftness']); // [SHADOWS]
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {
@@ -214,7 +220,8 @@ window.addEventListener('keydown', (e) => {
                    KeyM: 'morph',                                                    // [CDLOD] M
                    KeyN: 'normalMap',                                                // [NORMAL MAP] N
                    KeyG: 'detail',                                                   // [DETAIL NOISE] G
-                   KeyT: 'splat' }[e.code];                                          // [TEXTURE SPLATTING] T
+                   KeyT: 'splat',                                                    // [TEXTURE SPLATTING] T
+                   KeyH: 'shadows' }[e.code];                                        // [SHADOWS] H
   if (toggle) { $(toggle).checked = !$(toggle).checked; readParams(); }
 });
 
@@ -232,6 +239,7 @@ function heightAboveGround(p) {
 // ---- Main loop ----
 let last = performance.now();
 let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0, selectMs = 0;
+let shadowRebuilds = 0; // [SHADOWS] how often the shadow map was rebuilt
 let frozenCameraPos = null; // [GEOMIPMAPPING] LOD distances measured from here when frozen
 
 function frame(now) {
@@ -292,9 +300,15 @@ function frame(now) {
     texScale: params.texScale,
     triplanar: params.triplanar,
     heightBlend: params.heightBlend,
+    // [SHADOWS]
+    shadows: params.shadows,
+    sunElevation: params.sunElevation,
+    sunAzimuth: params.sunAzimuth,
+    shadowSoftness: params.shadowSoftness,
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
   selectMs = selectMs * 0.9 + r.selectMs * 0.1;
+  if (r.shadowRebuilt) shadowRebuilds++; // [SHADOWS]
 
   const gpu = renderer.timerExt
     ? (renderer.gpuMs === null ? '…' : renderer.gpuMs.toFixed(2) + ' ms')
@@ -315,6 +329,9 @@ function frame(now) {
     `select     ${selectMs.toFixed(2)} ms\n` +
     // [GEOMIPMAPPING] stats: visible chunks/nodes per level, level 0 first
     `levels     ${r.levelCounts.join(' ')}\n` +
+    // [SHADOWS] rebuilt only when sun, height or terrain change: watch this
+    // number stay still while you fly, and climb while you drag the sun.
+    (params.shadows ? `shadow map ${r.shadowSize}², rebuilt ${shadowRebuilds}×\n` : '') +
     genStats;
   requestAnimationFrame(frame);
 }

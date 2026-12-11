@@ -30,6 +30,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 4d | `src/normalmap.js` | Normal map: the slope at every texel, plus its mipmaps |
 | 4e | `src/detail.js` | Detail noise: GLSL gradient noise with derivatives, shared by both shaders |
 | 4f | `src/materials.js` | Texture splatting: procedural, tileable material textures (sand, grass, rock, snow) |
+| 4g | `src/shadows.js` | Shadows: a GPU pass that walks the heightmap towards the sun, into a shadow texture |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -74,6 +75,50 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 8 (done): shadows
+
+Every change is tagged **`[SHADOWS]`**. The new file `src/shadows.js` opens
+with an explanation.
+
+The problem: lighting only asked "does this point *face* the sun?". A valley
+behind a mountain was lit as if the mountain wasn't there.
+
+The fix: a **heightfield shadow map**. For every point of the terrain, walk
+across the heightmap towards the sun; if the terrain is ever higher than the
+ray, the point is in shadow. The GPU does this for all points at once by
+drawing into a texture, and the terrain shader looks the result up.
+
+| Where | What changed |
+|-------|--------------|
+| `src/shadows.js` | **New.** `TerrainShadows`: renders a full-screen triangle into an `R8` texture through a **framebuffer** (render to texture). Its fragment shader ray-marches the heightmap, with soft penumbras and early exit. Rebuilt only when sun, height or terrain change |
+| `src/renderer.js` | Sun direction from elevation/azimuth (was a constant); calls the shadow update before drawing; **fragment shader** multiplies sunlight by the shadow map |
+| `src/main.js`, `index.html` | Sun & shadows section: toggle (H), sun elevation, azimuth, softness; "shadow map" stat with a rebuild counter |
+
+Design choices worth knowing:
+
+* **Why not a classic shadow map** (render depth from the sun)? It handles
+  any object, but a huge terrain needs several maps at different scales
+  ("cascaded shadow maps") and careful tuning. A heightfield can be ray-marched
+  exactly instead. Add classic shadow maps when there are trees and buildings.
+* **Soft shadows:** the sun is a disc, so shadow edges are soft. The march
+  keeps the smallest angle between the ray and the terrain; near zero means
+  "partly hidden". Distant blockers give wider penumbras, as in reality.
+* **Strides grow with distance** (5% of the distance so far), so 160 steps
+  cross thousands of texels; the ray stops once it's above the highest peak.
+* **Compute once, use every frame:** flying around costs nothing extra.
+  Watch "rebuilt" stay still while you fly, and climb while you drag the sun.
+* Verified against a CPU ray march of the same heightmap: 96% agreement
+  (the rest is interpolation near the start of the ray).
+* Not included: shadows cast by detail noise (it isn't in the heightmap).
+
+Things to try:
+
+* Drag **Sun elevation** down to 3° to 5° for long evening shadows, and
+  **azimuth** around to watch them sweep across valleys.
+* **Softness**: 0.002 = hard noon shadows, 0.08 = hazy.
+* Toggle **H** with the sun low: shadows are a big part of what makes the
+  terrain look 3D.
 
 ## Step 7 (done): texture splatting
 
@@ -332,11 +377,13 @@ Recommended order:
    extra CDLOD levels for geometry, and per-pixel slopes for lighting.
 7. ✅ **Texture splatting**. Tiling material textures blended per pixel, with
    triplanar mapping and height blending.
-8. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+8. ✅ **Shadows**. A heightfield shadow map: ray-march towards the sun on the
+   GPU into a texture, rebuilt only when the sun or terrain change.
+9. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't
    available in WebGL/WebGPU.
 
-Other directions worth exploring: erosion simulation, texture splatting,
-shadows, water, infinite/streaming terrain (a natural fit with chunks).
+Other directions worth exploring: erosion simulation, water, atmospheric
+scattering (a real sky), infinite/streaming terrain (a natural fit with chunks).

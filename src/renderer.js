@@ -88,6 +88,18 @@
 //   uploadMaterials() uploads the textures; "Tint: Materials" shows weights.
 // =============================================================================
 //
+// =============================================================================
+// [SHADOWS] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: light = how much a pixel faces the sun. The sun was fixed, and
+//   nothing ever blocked it.
+// NOW: the sun direction comes from the panel (elevation, azimuth), and a
+//   SHADOW MAP texture (shadows.js) says how much sunlight reaches each point
+//   of the terrain. render() asks shadows.js to rebuild it when something it
+//   depends on changed; the fragment shader multiplies the sunlight by it.
+//   Sky (ambient) light still reaches shadowed areas, so they're bluish.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -100,6 +112,7 @@ import { extractFrustumPlanes, boxInFrustum } from './frustum.js'; // [FRUSTUM C
 import { invert, transformPoint } from './math.js';
 import { selectLevels } from './lod.js'; // [GEOMIPMAPPING]
 import { computeRanges, selectNodes } from './cdlod.js'; // [CDLOD]
+import { TerrainShadows } from './shadows.js'; // [SHADOWS]
 import { DETAIL_GLSL, DETAIL_WAVELENGTH, MAX_DETAIL_OCTAVES, EXTRA_NORMAL_OCTAVES, detailBound } from './detail.js'; // [DETAIL NOISE]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
@@ -280,6 +293,10 @@ uniform float uTexScale;                    // metres per texture repeat
 uniform bool uTriplanar;
 uniform bool uHeightBlend;
 uniform bool uShowWeights;                  // debug: colour = weights
+// [SHADOWS]
+uniform bool uShadows;
+uniform sampler2D uShadowMap;   // R8: sunlight 0..1 per point of the terrain
+uniform float uShadowScale;     // shadow-map texels per heightmap texel
 
 ${DETAIL_GLSL}
 
@@ -456,6 +473,16 @@ void main() {
 
   // --- Simple lighting: Lambert diffuse + sky ambient ---
   float diffuse = max(dot(n, uSunDir), 0.0);
+
+  // [SHADOWS] BEFORE: only the line above (does it FACE the sun?).
+  // NOW also: does the sun REACH it? Look it up in the shadow map, at this
+  // pixel's position (same mapping as the normal map, scaled to the shadow
+  // map's size, which can be smaller than the heightmap).
+  if (uShadows) {
+    vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
+    vec2 uv = (texel * uShadowScale + 0.5) / vec2(textureSize(uShadowMap, 0));
+    diffuse *= texture(uShadowMap, uv).r;
+  }
   vec3 lit = albedo * (vec3(1.0, 0.95, 0.85) * diffuse + vec3(0.25, 0.30, 0.40));
 
   // --- Distance fog ---
@@ -527,7 +554,9 @@ export class TerrainRenderer {
                         // [DETAIL NOISE]
                         'uDetailAmplitude', 'uDetailOctaves', 'uDetailFade', 'uDetailNormalOctaves',
                         // [TEXTURE SPLATTING]
-                        'uSplat', 'uMaterials', 'uTexScale', 'uTriplanar', 'uHeightBlend', 'uShowWeights']) {
+                        'uSplat', 'uMaterials', 'uTexScale', 'uTriplanar', 'uHeightBlend', 'uShowWeights',
+                        // [SHADOWS]
+                        'uShadows', 'uShadowMap', 'uShadowScale']) {
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
 
@@ -550,6 +579,11 @@ export class TerrainRenderer {
     this.anisotropyExt = gl.getExtension('EXT_texture_filter_anisotropic');
 
     this.materials = null; // [TEXTURE SPLATTING] the texture array (uploadMaterials)
+
+    // [SHADOWS] The shadow-map builder, and a counter that changes with every
+    // new terrain (so the shadow map knows it must be rebuilt).
+    this.shadows = new TerrainShadows(gl);
+    this.terrainVersion = 0;
 
     // [CDLOD] The patch's index buffers (triangles + wireframe lines).
     this.cdlodTriBuffer = gl.createBuffer();
@@ -641,6 +675,7 @@ export class TerrainRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.gridSize = size;
+    this.terrainVersion++; // [SHADOWS]
     this.cellSize = terrain.cellSize;
     this.halfWorld = terrain.halfWorld;
 
@@ -794,13 +829,19 @@ export class TerrainRenderer {
   //   texScale:        metres per texture repeat
   //   triplanar, heightBlend: the two techniques, to switch off and compare
   //   (tintMode 'materials' shows the weights)
+  // [SHADOWS] options:
+  //   shadows:         false = no shadows, like before
+  //   sunElevation:    degrees above the horizon
+  //   sunAzimuth:      degrees around the vertical axis
+  //   shadowSoftness:  penumbra width (bigger = softer edges)
   render({ viewProj, cullViewProj, cameraPos, heightScale, worldSize, drawMode,
            culling, tintMode, showBoxes, showFrustum,
            lod, lodCameraPos, pixelsPerRadian, maxPixelError, stitch,
            lodMode, lodDistance, morph, lodCameraHeight,
            normalMap, // [NORMAL MAP] false = per-vertex normals, like before
            detail, detailLevels, detailStrength, // [DETAIL NOISE]
-           splat, texScale, triplanar, heightBlend }) { // [TEXTURE SPLATTING]
+           splat, texScale, triplanar, heightBlend, // [TEXTURE SPLATTING]
+           shadows, sunElevation, sunAzimuth, shadowSoftness }) { // [SHADOWS]
     const gl = this.gl;
     const fog = [0.62, 0.74, 0.86];
 
@@ -928,11 +969,25 @@ export class TerrainRenderer {
     }
     const selectMs = performance.now() - selectStart;
 
+    // [SHADOWS] BEFORE: the sun was always normalize([0.5, 0.6, 0.3]).
+    // NOW: from elevation and azimuth (angles -> a direction).
+    const el = sunElevation * Math.PI / 180, az = sunAzimuth * Math.PI / 180;
+    const sunDir = [Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)];
+    // [SHADOWS] Rebuild the shadow map if the sun, height or terrain changed.
+    // (Done before drawing the terrain: it uses its own framebuffer.)
+    let shadowRebuilt = false;
+    if (shadows) {
+      shadowRebuilt = this.shadows.update({
+        heightmap: this.heightmap, gridSize: this.gridSize, cellSize: this.cellSize,
+        heightScale, sunDir, softness: shadowSoftness, terrainVersion: this.terrainVersion,
+      });
+    }
+
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.uniforms.uViewProj, false, viewProj);
     gl.uniform3fv(this.uniforms.uCameraPos, cameraPos);
     gl.uniform1f(this.uniforms.uHeightScale, heightScale);
-    gl.uniform3fv(this.uniforms.uSunDir, normalize([0.5, 0.6, 0.3]));
+    gl.uniform3fv(this.uniforms.uSunDir, sunDir); // [SHADOWS] was normalize([0.5, 0.6, 0.3])
     gl.uniform3fv(this.uniforms.uFogColor, fog);
     // [WORLD SIZE] Was a fixed 0.0006 (tuned for 1024 m). Scaling it with the
     // world keeps the far edge hazy at any size. Haze with distance is also
@@ -974,6 +1029,14 @@ export class TerrainRenderer {
     gl.uniform1i(this.uniforms.uTriplanar, triplanar ? 1 : 0);
     gl.uniform1i(this.uniforms.uHeightBlend, heightBlend ? 1 : 0);
     gl.uniform1i(this.uniforms.uShowWeights, tintMode === 'materials' ? 1 : 0);
+
+    // [SHADOWS] The shadow map on unit 3.
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.shadows.texture);
+    gl.uniform1i(this.uniforms.uShadowMap, 3);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1i(this.uniforms.uShadows, shadows && this.shadows.texture ? 1 : 0);
+    gl.uniform1f(this.uniforms.uShadowScale, (this.shadows.size - 1) / (this.gridSize - 1));
 
     // [GPU HEIGHTMAP] BEFORE: each chunk bound its own VAO inside the loop.
     // NOW: every chunk uses the same grid, so bind it once for all of them.
@@ -1070,6 +1133,8 @@ export class TerrainRenderer {
       trianglesDrawn,  // [GEOMIPMAPPING] now depends on each chunk's level
       levelCounts,     // [GEOMIPMAPPING] how many visible chunks/nodes at each level
       selectMs,        // [CDLOD] culling + LOD selection together
+      shadowRebuilt,   // [SHADOWS] true in frames where the shadow map was rebuilt
+      shadowSize: this.shadows.size,
     };
   }
 
@@ -1149,7 +1214,3 @@ function boxCorners(min, max) {
 // The 12 edges of a box: pairs of corners that differ in exactly one bit.
 const BOX_EDGES = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
 
-function normalize(v) {
-  const l = Math.hypot(v[0], v[1], v[2]);
-  return [v[0] / l, v[1] / l, v[2] / l];
-}
