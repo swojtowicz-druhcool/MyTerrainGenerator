@@ -72,6 +72,16 @@
 //   a detail level is just another level.
 // =============================================================================
 
+// =============================================================================
+// [WATER] What changed in this file
+// -----------------------------------------------------------------------------
+// A node's box used to hold just its terrain. Now it also holds its WATER
+// (lakes, rivers: tree.waterMax, made by water.js; the sea: seaLevel), so a
+// node that is all lake isn't culled because its lake bed is off screen.
+// Each selected node also reports waterTop, its highest water, so the
+// renderer can skip the water pass for nodes where all water is underground.
+// =============================================================================
+
 import { boxInFrustum } from './frustum.js';
 
 // ---- 1. Quadtree bounds --------------------------------------------------------
@@ -213,7 +223,8 @@ export function computeRanges(levelCount, leafWorldSize, lodDistance) {
 // lodCamera = [x, heightAboveGround, z]: see "HOW DISTANCE IS MEASURED" above.
 export function selectNodes(tree, patch, { lodCamera, ranges, planes, culling,
                                            cellSize, halfWorld, heightScale,
-                                           detailLevels = 0, detailMargin = 0 }) { // [DETAIL NOISE]
+                                           detailLevels = 0, detailMargin = 0, // [DETAIL NOISE]
+                                           seaLevel = -Infinity }) {           // [WATER] 0..1 units
   const { N, leavesPerSide, minH, maxH } = tree;
   const D = detailLevels;                       // [DETAIL NOISE]
   const levelCount = tree.levelCount + D;       // [DETAIL NOISE] was tree.levelCount
@@ -233,10 +244,14 @@ export function selectNodes(tree, patch, { lodCamera, ranges, planes, culling,
     const i = (nz >> shift) * per + (nx >> shift);
     const x0 = nx * sizeTexels * cellSize - halfWorld, z0 = nz * sizeTexels * cellSize - halfWorld;
     const span = sizeTexels * cellSize;
+    // [WATER] Highest water surface in the node (metres; -Infinity = none).
+    const waterTop = Math.max(tree.waterMax ? tree.waterMax[T][i] : -Infinity, seaLevel) * heightScale;
     return {
       // [DETAIL NOISE] grown by the most the noise can add or remove
       min: [x0, minH[T][i] * heightScale - detailMargin, z0],
-      max: [x0 + span, maxH[T][i] * heightScale + detailMargin, z0 + span],
+      // [WATER] the box goes up to the water surface if that's higher
+      max: [x0 + span, Math.max(maxH[T][i] * heightScale + detailMargin, waterTop), z0 + span],
+      waterTop,
     };
   };
 

@@ -34,7 +34,7 @@
   <canvas id="gl"></canvas>
 
   <div id="panel">
-    <h1>Heightfield terrain: CDLOD + erosion</h1>
+    <h1>Heightfield terrain: CDLOD + water</h1>
 
     <label>Grid size
       <select id="size">
@@ -76,11 +76,18 @@
     </label>
     <button id="randomSeed">Random seed</button>
 
+    <!-- [WATER] sea, lakes, rivers -->
+    <h2>Water</h2>
+    <label class="check"><input id="water" type="checkbox" checked> Water <kbd>O</kbd></label>
+    <label>Sea level (% of height) <input id="seaLevel" type="range" min="0" max="60" step="0.5" value="5"><output></output></label>
+    <label class="check"><input id="lakes" type="checkbox" checked> Lakes</label>
+    <label>River catchment (%) <input id="riverCatchment" type="range" min="0.05" max="3" step="0.05" value="0.3"><output></output></label>
+
     <!-- [EROSION] water droplets carve the heightfield before it's drawn -->
     <h2>Erosion</h2>
     <label class="check"><input id="erosion" type="checkbox" checked> Hydraulic erosion <kbd>R</kbd></label>
     <label>Rain (drops / texel) <input id="erosionDensity" type="range" min="0.05" max="3" step="0.05" value="0.5"><output></output></label>
-    <label>Erosion grid
+    <label>Erosion + water grid
       <select id="erosionResolution">
         <option value="257">257 × 257 (fast, broad)</option>
         <option value="513" selected>513 × 513</option>
@@ -172,7 +179,8 @@
       Detail: 16 km world, fly low (Q), toggle G; wireframe shows the extra levels.<br>
       Splatting: fly close to a cliff, toggle Triplanar; Tint: Materials shows the weights.<br>
       Shadows: drag Sun elevation down to 3° for long evening shadows.<br>
-      Erosion: toggle R with a low sun; Tint: Erosion shows where water ran.
+      Erosion: toggle R with a low sun; Tint: Erosion shows where water ran.<br>
+      Water: drag Sea level; fly low over a lake towards the sun for glints.
     </div>
   </div>
 

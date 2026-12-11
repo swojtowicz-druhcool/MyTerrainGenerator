@@ -24,6 +24,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 1 | `src/noise.js` | Perlin noise + fBm: stack octaves of smooth noise into hill shapes |
 | 2 | `src/heightfield.js` | Sample fBm on an N×N grid → `Float32Array` of heights (0..1) |
 | 2b | `src/erosion.js` | Hydraulic erosion: simulated raindrops carve the heights before drawing |
+| 2c | `src/water.js` | Lakes (priority-flood), rivers (flow accumulation), carved channels, the water surface map |
 | 3 | `src/mesh.js` | Cut the grid into chunks: a bounding box and LOD errors per chunk, and the one small grid all chunks share |
 | 4 | `src/frustum.js` | Frustum planes from the camera matrix, box-vs-frustum test |
 | 4b | `src/lod.js` | GeoMipMapping: index buffers per detail level, crack stitching, per-frame level choice |
@@ -76,6 +77,60 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 10 (done): water
+
+Every change is tagged **`[WATER]`**. The new file `src/water.js` opens with an
+explanation; the water shaders are in `src/renderer.js`.
+
+**Where the water is** (CPU, `water.js`):
+
+* **Sea**: everything below a level. Just a uniform, so the slider is instant.
+* **Lakes**: **priority-flood** (Barnes et al., 2014). Flood the map from its
+  edges, always continuing from the lowest cell reached so far; a cell lower
+  than the one it was reached from is in a hollow and fills up to that level.
+  One pass finds the spill level of every hollow. Tiny ones (puddles) are dropped.
+* **Rivers**: the flood also says where each cell drains (the cell it was
+  reached from). Passing every cell's rain downstream, from the top, gives
+  **flow accumulation**: how much land drains through each cell. Enough land
+  = a river, which **carves a channel** into the terrain, wider and deeper
+  downstream.
+* The result is a **water surface map**: the surface where wet, slightly below
+  the ground where dry.
+
+**How it's drawn** (GPU, `renderer.js`): a second pass over the same CDLOD
+nodes, with the terrain's vertex shader compiled with `#define WATER`, so the
+surface follows the water map (same LOD, same morphing, no cracks). The **depth
+test draws the shorelines**: wherever the surface is below the ground, the
+terrain hides it. The fragment shader does:
+
+* **depth** = surface minus the heightmap below, so shallow water is clear and
+  deep water is dark, **blended** over the terrain (premultiplied alpha, no depth writes)
+* **waves**: moving noise slopes (the derivative trick from detail noise)
+* **Fresnel reflection** of a sky gradient: mirror-like at grazing angles,
+  see-through looking down
+* a **sun glint**, switched off where the shadow map says the sun is blocked
+* **foam** in very shallow water along the shores
+
+| Where | What changed |
+|-------|--------------|
+| `src/water.js` | **New.** `buildWater` (priority-flood, flow accumulation, lakes, river channels, surface map) and `buildWaterBounds` (highest water per quadtree node) |
+| `src/renderer.js` | Water program (`WATER_VERTEX_SHADER` = terrain's + `#define WATER`, `WATER_FRAGMENT_SHADER`), `uploadWater`, the blended water pass; nodes without water above their lowest ground are skipped |
+| `src/cdlod.js` | Node boxes reach up to the water surface / sea, so nodes that are all lake aren't culled; nodes report `waterTop` |
+| `src/main.js`, `index.html` | Third cache stage (noise → erosion → water); Water section: toggle (O), sea level (instant), lakes, river catchment |
+
+Cost at 1025²: ~0.2 s to find the water (513² grid); the water pass adds
+one draw call per node that has water.
+
+Things to try:
+
+* Drag **Sea level**: valleys flood into fjords and islands.
+* Fly low over a lake towards the sun (azimuth): Fresnel reflection and glints.
+* **River catchment** at 0.05%: streams everywhere; 2%: only big rivers.
+* Turn **Lakes** off: rivers still flow through the basins (in channels).
+* Ideas to go further: flowing water (scroll the waves along the river
+  direction: a "flow map"), real reflections of the terrain (render the scene
+  mirrored into a texture), underwater fog when the camera dives.
 
 ## Step 9 (done): erosion
 
@@ -435,11 +490,13 @@ Recommended order:
    GPU into a texture, rebuilt only when the sun or terrain change.
 9. ✅ **Erosion**. Droplet-based hydraulic erosion carves gullies and fills
    valleys; its flow and sediment map paints the terrain.
-10. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+10. ✅ **Water**. Sea, lakes (priority-flood) and rivers (flow accumulation,
+    carved channels), drawn as a blended second pass over the CDLOD nodes.
+11. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't
    available in WebGL/WebGPU.
 
-Other directions worth exploring: water (rivers from the flow map), atmospheric
+Other directions worth exploring: atmospheric
 scattering (a real sky), infinite/streaming terrain (a natural fit with chunks).

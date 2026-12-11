@@ -7,6 +7,7 @@ import { FlyCamera } from './camera.js';
 import { buildSlopeMap } from './normalmap.js'; // [NORMAL MAP]
 import { buildMaterialTextures } from './materials.js'; // [TEXTURE SPLATTING]
 import { erodeHeightfield } from './erosion.js'; // [EROSION]
+import { buildWater } from './water.js'; // [WATER]
 
 
 // Above this grid size a rebuild takes seconds, so sliders only rebuild when
@@ -59,6 +60,10 @@ let cachedHeightfield = null, cachedKey = '';
 // so changing erosion settings re-erodes without re-generating the noise.
 let rawHeightfield = null, rawKey = '';
 let erosionMs = 0, erosionInfo = '';
+// [WATER] A third level: raw -> eroded -> with river channels carved
+// (cachedHeightfield, the one we draw). Water settings re-run only this step.
+let erodedHeightfield = null, erodedKey = '';
+let waterResult = null, waterMs = 0, waterInfo = '';
 // [NORMAL MAP] The slope map depends only on the heightfield (not on the
 // Height slider: slopes are stored in 0..1 units and scaled in the shader),
 // so we only rebuild and re-upload it when the heightfield changes.
@@ -107,6 +112,11 @@ function readParams() {
   params.erosion = $('erosion').checked;
   params.erosionDensity = parseFloat($('erosionDensity').value);
   params.erosionResolution = parseInt($('erosionResolution').value, 10);
+  // [WATER]
+  params.water = $('water').checked;
+  params.lakes = $('lakes').checked;
+  params.riverCatchment = parseFloat($('riverCatchment').value);
+  params.seaLevel = parseFloat($('seaLevel').value) / 100; // % of Height -> 0..1
   // Grey out the controls that don't apply to the current LOD mode.
   for (const el of document.querySelectorAll('[data-mode]')) {
     el.classList.toggle('inactive', el.dataset.mode !== params.lodMode);
@@ -148,7 +158,7 @@ async function regenerate() {
     // =========================================================================
     const fullKey = key + '|' + (params.erosion ? [params.erosionDensity, params.erosionResolution].join() : 'no erosion');
     let erosionCached = true;
-    if (fullKey !== cachedKey) {
+    if (fullKey !== erodedKey) { // [WATER] was cachedKey
       erosionCached = false;
       const e0 = performance.now();
       if (params.erosion) {
@@ -158,16 +168,46 @@ async function regenerate() {
             statusEl.textContent = `Eroding: ${Math.round(fraction * 100)}%`;
             await nextFrame(); // let the page repaint
           });
-        cachedHeightfield = { size: rawHeightfield.size, heights: result.heights };
+        erodedHeightfield = { size: rawHeightfield.size, heights: result.heights }; // [WATER] was cachedHeightfield
         renderer.uploadErosionMap(result.map);
         erosionInfo = `${result.stats.droplets.toLocaleString()} drops at ${result.stats.resolution}²`;
       } else {
-        cachedHeightfield = rawHeightfield;
+        erodedHeightfield = rawHeightfield; // [WATER] was cachedHeightfield
         renderer.uploadErosionMap(null);
         erosionInfo = 'off';
       }
       erosionMs = performance.now() - e0;
-      cachedKey = fullKey;
+      erodedKey = fullKey; // [WATER] was cachedKey
+    }
+
+    // =========================================================================
+    // [WATER] Lakes and rivers (water.js): find the water, carve the river
+    // channels. The sea needs nothing here: it's a level in the shader.
+    // =========================================================================
+    const waterKey = fullKey + '|' + (params.water
+      ? [params.lakes, params.riverCatchment, params.erosionResolution].join() : 'no water');
+    let waterCached = true;
+    if (waterKey !== cachedKey) {
+      waterCached = false;
+      const w0 = performance.now();
+      if (params.water) {
+        statusEl.textContent = 'Finding lakes and rivers…';
+        await nextFrame();
+        waterResult = buildWater(erodedHeightfield, {
+          resolution: params.erosionResolution, lakes: params.lakes,
+          riverThreshold: params.riverCatchment / 100,
+        });
+        cachedHeightfield = { size: erodedHeightfield.size, heights: waterResult.heights };
+        const cells = waterResult.water.size ** 2;
+        waterInfo = `lakes ${(100 * waterResult.stats.lakeCells / cells).toFixed(1)}%, ` +
+                    `river cells ${waterResult.stats.riverCells.toLocaleString()}`;
+      } else {
+        waterResult = null;
+        cachedHeightfield = erodedHeightfield;
+        waterInfo = 'off';
+      }
+      waterMs = performance.now() - w0;
+      cachedKey = waterKey;
     }
     const tMesh = performance.now(); // [EROSION] mesh timing starts after erosion
     // [CHUNKS] Build chunks instead of one big mesh.
@@ -176,6 +216,7 @@ async function regenerate() {
     const terrain = buildChunkedTerrain(cachedHeightfield, params.worldSize, params.chunkQuads);
     const t2 = performance.now();
     renderer.uploadTerrain(terrain, cachedHeightfield); // [GPU HEIGHTMAP] + the heights, as a texture
+    renderer.uploadWater(waterResult ? waterResult.water : null); // [WATER] after: it extends the new quadtree
 
     // [NORMAL MAP] Slopes + mipmaps on the CPU, then upload as a texture.
     let slopeMapCached = true;
@@ -207,6 +248,7 @@ async function regenerate() {
       `grid step  ${(params.worldSize / (params.size - 1)).toFixed(1)} m\n` + // [WORLD SIZE]
       `noise      ${(t1 - t0).toFixed(0)} ms${t1 - t0 < 1 ? ' (cached)' : ''}\n` +
       `erosion    ${erosionCached ? '0 ms (cached)' : erosionMs.toFixed(0) + ' ms'}, ${erosionInfo}\n` + // [EROSION]
+      `water      ${waterCached ? '0 ms (cached)' : waterMs.toFixed(0) + ' ms'}, ${waterInfo}\n` +       // [WATER]
       `mesh       ${(t2 - tMesh).toFixed(0)} ms\n` +
       `normal map ${slopeMapCached ? '0 ms (cached)' : slopeMapMs.toFixed(0) + ' ms'}\n` + // [NORMAL MAP]
       `upload     ${(t3 - t2).toFixed(0)} ms\n` +
@@ -217,6 +259,7 @@ async function regenerate() {
     statusEl.textContent = e.message + ' Try a smaller size.';
     cachedHeightfield = null; cachedKey = ''; // don't keep a heightfield the GPU refused
     rawHeightfield = null; rawKey = '';       // [EROSION]
+    erodedHeightfield = null; erodedKey = ''; // [WATER]
     slopeMapKey = '';
     // The previous terrain is still on screen: put the size back to match it.
     if (lastGoodSize) $('size').value = lastGoodSize;
@@ -235,7 +278,8 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'normalMap',                       // [NORMAL MAP]
                            'detail', 'detailLevels', 'detailStrength', // [DETAIL NOISE]
                            'splat', 'texScale', 'triplanar', 'heightBlend', // [TEXTURE SPLATTING]
-                           'shadows', 'sunElevation', 'sunAzimuth', 'shadowSoftness']); // [SHADOWS]
+                           'shadows', 'sunElevation', 'sunAzimuth', 'shadowSoftness', // [SHADOWS]
+                           'seaLevel']); // [WATER] the sea is just a level in the shader
 
 for (const input of document.querySelectorAll('#panel input, #panel select')) {
   if (DRAW_ONLY.has(input.id)) {
@@ -245,7 +289,7 @@ for (const input of document.querySelectorAll('#panel input, #panel select')) {
   // 'input' fires continuously while dragging; 'change' fires on release.
   // [EROSION] Erosion takes about a second even on small grids: its slider
   // always waits for release.
-  const slow = input.id === 'erosionDensity';
+  const slow = input.id === 'erosionDensity' || input.id === 'riverCatchment'; // [WATER] rivers too
   input.addEventListener('input', () => {
     if (!slow && parseInt($('size').value, 10) <= LIVE_UPDATE_MAX_SIZE) regenerate();
     else readParams(); // just update the number labels
@@ -268,10 +312,11 @@ window.addEventListener('keydown', (e) => {
                    KeyG: 'detail',                                                   // [DETAIL NOISE] G
                    KeyT: 'splat',                                                    // [TEXTURE SPLATTING] T
                    KeyH: 'shadows',                                                  // [SHADOWS] H
-                   KeyR: 'erosion' }[e.code];                                        // [EROSION] R
+                   KeyR: 'erosion',                                                  // [EROSION] R
+                   KeyO: 'water' }[e.code];                                          // [WATER] O
   if (toggle) {
     $(toggle).checked = !$(toggle).checked;
-    if (toggle === 'erosion') regenerate(); // [EROSION] changes the terrain itself
+    if (toggle === 'erosion' || toggle === 'water') regenerate(); // [EROSION] [WATER] change the terrain itself
     else readParams();
   }
 });
@@ -356,6 +401,10 @@ function frame(now) {
     sunElevation: params.sunElevation,
     sunAzimuth: params.sunAzimuth,
     shadowSoftness: params.shadowSoftness,
+    // [WATER]
+    water: params.water,
+    seaLevel: params.seaLevel,
+    time: now / 1000,
   });
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
   selectMs = selectMs * 0.9 + r.selectMs * 0.1;

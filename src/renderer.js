@@ -111,6 +111,17 @@
 // "Tint: Erosion" shows the map itself (blue = flow, pink = sediment).
 // =============================================================================
 //
+// =============================================================================
+// [WATER] What changed in this file
+// -----------------------------------------------------------------------------
+// A SECOND PASS after the terrain: the same CDLOD nodes are drawn again
+// with the water shaders (a second program). Its vertex shader is the
+// terrain's, compiled with WATER defined: heights come from the water
+// surface map (water.js) or the sea level. It's drawn with BLENDING on
+// (see-through) and without writing depth. Nodes with no water above their
+// lowest ground are skipped. uploadWater() uploads the water surface map.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -124,6 +135,7 @@ import { invert, transformPoint } from './math.js';
 import { selectLevels } from './lod.js'; // [GEOMIPMAPPING]
 import { computeRanges, selectNodes } from './cdlod.js'; // [CDLOD]
 import { TerrainShadows } from './shadows.js'; // [SHADOWS]
+import { buildWaterBounds } from './water.js'; // [WATER]
 import { DETAIL_GLSL, DETAIL_WAVELENGTH, MAX_DETAIL_OCTAVES, EXTRA_NORMAL_OCTAVES, detailBound } from './detail.js'; // [DETAIL NOISE]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
@@ -163,6 +175,10 @@ uniform bool uUseNormalMap;       // [NORMAL MAP] on: the fragment shader does n
 uniform float uDetailAmplitude;   // metres, octave 0 (0 = no detail)
 uniform int uDetailOctaves;       // how many octaves the geometry gets
 uniform vec2 uDetailFade[${MAX_DETAIL_OCTAVES}];   // per octave: (start, end) LOD distance of its fade-out
+// [WATER] (used when compiled as the water shader, see WATER_VERTEX_SHADER)
+uniform highp sampler2D uWaterMap; // R32F water surface, 0..1 units (water.js)
+uniform float uWaterScale;         // water-map texels per heightmap texel
+uniform float uSeaLevel;           // 0..1 units
 
 ${DETAIL_GLSL}
 
@@ -210,7 +226,22 @@ vec3 positionAt(vec2 t) {
   // [CDLOD] Horizontal distance + the camera's height above the ground (which
   // is uLodCameraPos.y): the same measure node selection uses (see cdlod.js).
   float d = distance(vec3(p.x, 0.0, p.z), uLodCameraPos);
+#ifdef WATER
+  // [WATER] The water pass: same grid, same LOD and morphing, but the height
+  // is the WATER SURFACE: the water map (bilinear, like heightBetween) or the
+  // sea, whichever is higher. Where it's below the ground, the depth test
+  // hides it; that's what draws the shorelines.
+  vec2 w = t * uWaterScale;
+  int size = textureSize(uWaterMap, 0).x;
+  ivec2 i = ivec2(floor(w));
+  vec2 f = w - floor(w);
+  ivec2 hi = ivec2(size - 1);
+  float a = texelFetch(uWaterMap, min(i, hi), 0).r,               b = texelFetch(uWaterMap, min(i + ivec2(1, 0), hi), 0).r;
+  float c = texelFetch(uWaterMap, min(i + ivec2(0, 1), hi), 0).r, e = texelFetch(uWaterMap, min(i + ivec2(1, 1), hi), 0).r;
+  p.y = max(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), uSeaLevel) * uHeightScale;
+#else
   p.y = heightBetween(t) + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
+#endif
   return p;
 }
 
@@ -529,6 +560,114 @@ void main() {
 }
 `;
 
+// =============================================================================
+// [WATER] The water shaders.
+// Vertex: the terrain's vertex shader with WATER defined (see positionAt).
+// Fragment: how water looks. Everything here is per pixel:
+//   - DEPTH: water surface minus the terrain under it (read from the
+//     heightmap). Shallow water is clear, deep water dark: opacity grows
+//     with depth, and we BLEND with the terrain already drawn behind it.
+//   - WAVES: a few octaves of moving noise give a rippled normal (the
+//     derivative trick from detail.js again).
+//   - REFLECTION: water reflects the sky more at grazing angles (Fresnel:
+//     look straight down = see into it, look across = see a mirror).
+//     The "sky" is a simple gradient + a sharp sun glint, which the shadow
+//     map switches off where mountains block the sun.
+//   - FOAM where the water gets very shallow, along the shores.
+// =============================================================================
+const WATER_VERTEX_SHADER = VERTEX_SHADER.replace('#version 300 es', '#version 300 es\n#define WATER');
+
+const WATER_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+precision highp int; // uGridSize is shared with the vertex shader: same precision needed
+
+in vec3 vWorldPos;
+
+uniform vec3 uCameraPos;
+uniform vec3 uSunDir;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+uniform float uTime;                 // seconds, for moving waves
+uniform highp sampler2D uHeightmap;  // to know the depth
+uniform int uGridSize;
+uniform float uCellSize;
+uniform float uHalfWorld;
+uniform float uHeightScale;
+uniform bool uShadows;               // [SHADOWS] no sun glint in shadow
+uniform sampler2D uShadowMap;
+uniform float uShadowScale;
+
+${DETAIL_GLSL}
+
+out vec4 outColor;
+
+float terrainHeight(vec2 t) {        // bilinear heightmap, metres
+  ivec2 i = ivec2(floor(t));
+  vec2 f = t - floor(t);
+  ivec2 hi = ivec2(uGridSize - 1);
+  float a = texelFetch(uHeightmap, clamp(i, ivec2(0), hi), 0).r;
+  float b = texelFetch(uHeightmap, clamp(i + ivec2(1, 0), ivec2(0), hi), 0).r;
+  float c = texelFetch(uHeightmap, clamp(i + ivec2(0, 1), ivec2(0), hi), 0).r;
+  float d = texelFetch(uHeightmap, clamp(i + ivec2(1, 1), ivec2(0), hi), 0).r;
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y) * uHeightScale;
+}
+
+void main() {
+  vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
+  float depth = vWorldPos.y - terrainHeight(texel);   // metres of water here
+  if (depth <= 0.0) discard;                           // (the depth test usually got it already)
+
+  // --- Waves: moving noise slopes, 3 sizes (metres), fading when < 2 pixels ---
+  vec2 p = vWorldPos.xz;
+  float footprint = max(length(dFdx(p)), length(dFdy(p)));   // metres per pixel
+  vec2 slope = vec2(0.0);
+  for (int i = 0; i < 3; i++) {
+    float wavelength = 9.0 / pow(2.6, float(i));
+    vec2 drift = uTime * vec2(0.4, 0.3) * (1.0 + float(i) * 0.6);
+    float fade = 1.0 - smoothstep(0.25 * wavelength, 0.5 * wavelength, footprint);
+    slope += fade * 0.12 * gradientNoise(p / wavelength + drift + float(i) * 13.0).yz;
+  }
+  vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
+
+  // --- Sunlight reaching the water ([SHADOWS] map) ---
+  float sun = 1.0;
+  if (uShadows) {
+    vec2 uv = (texel * uShadowScale + 0.5) / vec2(textureSize(uShadowMap, 0));
+    sun = texture(uShadowMap, uv).r;
+  }
+
+  // --- Reflection: Fresnel (Schlick's approximation, water: 2% head-on) ---
+  vec3 toEye = normalize(uCameraPos - vWorldPos);
+  float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(n, toEye), 0.0), 5.0);
+  vec3 r = reflect(-toEye, n);
+  vec3 sky = mix(uFogColor, vec3(0.22, 0.42, 0.75), clamp(r.y * 2.0, 0.0, 1.0));
+  float glint = pow(max(dot(r, uSunDir), 0.0), 400.0) * 6.0 * sun;
+
+  // --- The water body: dark blue-green, lit a little by the sun ---
+  vec3 body = vec3(0.02, 0.09, 0.11) * (0.35 + 0.65 * sun * max(uSunDir.y, 0.0) * 2.0);
+  float opacity = 1.0 - exp(-depth * 0.8);              // 63% at 1.25 m
+
+  vec3 color = mix(body, sky, fresnel);
+  float alpha = opacity + (1.0 - opacity) * fresnel;    // reflection also hides the bottom
+
+  // --- Shore foam ---
+  float shore = 1.0 - smoothstep(0.0, 0.5, depth);
+  float foam = shore * smoothstep(0.0, 0.35, gradientNoise(p * 0.7 + uTime * vec2(0.2, -0.15)).x + 0.15);
+  color = mix(color, vec3(0.9), foam * 0.7);
+  alpha = max(alpha, foam * 0.7);
+
+  // --- Fog, same as the terrain ---
+  float dist = length(vWorldPos - uCameraPos);
+  float fog = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+  color = mix(color, uFogColor, fog);
+  glint *= 1.0 - fog;
+
+  // Premultiplied alpha: blend with ONE, ONE_MINUS_SRC_ALPHA. The glint is
+  // added on top (light, not paint).
+  outColor = vec4(color * alpha + glint, alpha);
+}
+`;
+
 // [FRUSTUM CULLING] Debug shader for coloured lines (chunk boxes, frustum).
 const LINE_VERTEX_SHADER = `#version 300 es
 layout(location = 0) in vec3 aPosition;
@@ -625,6 +764,20 @@ export class TerrainRenderer {
 
     this.erosionMap = null; // [EROSION] flow + sediment texture (uploadErosionMap)
     this.erosionSize = 0;
+
+    // [WATER] The water program: terrain vertex shader (+ WATER), water
+    // fragment shader. Same names, different program -> its own locations.
+    this.waterProgram = createProgram(gl, WATER_VERTEX_SHADER, WATER_FRAGMENT_SHADER);
+    this.waterUniforms = {};
+    for (const name of ['uViewProj', 'uChunkOrigin', 'uNodeStep', 'uMorphRange', 'uLodCameraPos',
+                        'uGridSize', 'uCellSize', 'uHalfWorld', 'uHeightScale', 'uUseNormalMap',
+                        'uDetailOctaves', 'uHeightmap', 'uWaterMap', 'uWaterScale', 'uSeaLevel',
+                        'uCameraPos', 'uSunDir', 'uFogColor', 'uFogDensity', 'uTime',
+                        'uShadows', 'uShadowMap', 'uShadowScale']) {
+      this.waterUniforms[name] = gl.getUniformLocation(this.waterProgram, name);
+    }
+    this.waterMap = null;
+    this.waterSize = 0;
 
     // [CDLOD] The patch's index buffers (triangles + wireframe lines).
     this.cdlodTriBuffer = gl.createBuffer();
@@ -803,6 +956,29 @@ export class TerrainRenderer {
     this.erosionSize = map.size;
   }
 
+  // ===========================================================================
+  // [WATER] Upload the water surface map (R32F, read with texelFetch like the
+  // heightmap) and add its highest water per node to the quadtree.
+  // null = no lakes or rivers (the sea still works: it's a uniform).
+  // Call after uploadTerrain (it needs the new quadtree).
+  // ===========================================================================
+  uploadWater(water) {
+    const gl = this.gl;
+    if (this.waterMap) { gl.deleteTexture(this.waterMap); this.waterMap = null; }
+    if (this.quadtree) this.quadtree.waterMax = undefined;
+    if (!water) return;
+    this.waterMap = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.waterMap);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, water.size, water.size, 0, gl.RED, gl.FLOAT, water.surface);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.waterSize = water.size;
+    this.quadtree.waterMax = buildWaterBounds(water, this.quadtree, this.gridSize);
+  }
+
   uploadNormalMap(levels) {
     const gl = this.gl;
     if (this.normalMap) gl.deleteTexture(this.normalMap);
@@ -895,6 +1071,10 @@ export class TerrainRenderer {
   //   sunElevation:    degrees above the horizon
   //   sunAzimuth:      degrees around the vertical axis
   //   shadowSoftness:  penumbra width (bigger = softer edges)
+  // [WATER] options:
+  //   water:           false = no water pass
+  //   seaLevel:        0..1 of the Height (instant: a uniform)
+  //   time:            seconds, animates the waves
   render({ viewProj, cullViewProj, cameraPos, heightScale, worldSize, drawMode,
            culling, tintMode, showBoxes, showFrustum,
            lod, lodCameraPos, pixelsPerRadian, maxPixelError, stitch,
@@ -902,7 +1082,8 @@ export class TerrainRenderer {
            normalMap, // [NORMAL MAP] false = per-vertex normals, like before
            detail, detailLevels, detailStrength, // [DETAIL NOISE]
            splat, texScale, triplanar, heightBlend, // [TEXTURE SPLATTING]
-           shadows, sunElevation, sunAzimuth, shadowSoftness }) { // [SHADOWS]
+           shadows, sunElevation, sunAzimuth, shadowSoftness, // [SHADOWS]
+           water, seaLevel, time }) { // [WATER]
     const gl = this.gl;
     const fog = [0.62, 0.74, 0.86];
 
@@ -961,6 +1142,7 @@ export class TerrainRenderer {
         lodCamera, ranges: r.ranges, planes, culling,
         cellSize: this.cellSize, halfWorld: this.halfWorld, heightScale,
         detailLevels: D, detailMargin: detailBound(detailAmplitude, detailOctaves), // [DETAIL NOISE]
+        seaLevel: water ? seaLevel : -Infinity, // [WATER] boxes reach up to the sea
       });
       // [DETAIL NOISE] Octave i (width 4 / 2^i texels) needs vertices at most
       // 1/4 of its width apart, i.e. level D - i or finer. It fades out while
@@ -981,6 +1163,8 @@ export class TerrainRenderer {
           triBuffer: this.cdlodTriBuffer, lineBuffer: this.cdlodLineBuffer,
           level: node.level,
           box: node.box,
+          // [WATER] Any water above this node's lowest ground? Else skip it in the water pass.
+          hasWater: water && node.box.waterTop > node.box.min[1],
           tint: this.debugTint(node.x / node.size, node.z / node.size),
         });
       }
@@ -1015,6 +1199,7 @@ export class TerrainRenderer {
       for (const chunk of visible) {
         items.push({
           origin: chunk.origin, step: 1, morphRange: [0, 0],
+          hasWater: water, // [WATER] no per-chunk water bounds here: draw all
           // [GEOMIPMAPPING] Which slice of the shared index buffer to draw.
           part: this.lod.variants[chunk.level][chunk.stitchMask],
           triBuffer: this.triangleIndexBuffer, lineBuffer: this.lineIndexBuffer,
@@ -1124,12 +1309,13 @@ export class TerrainRenderer {
     }
 
     // Per-item uniforms, shared by the triangle and wireframe passes.
-    const setItemUniforms = (item) => {
+    // [WATER] Takes the program's uniform locations (terrain or water).
+    const setItemUniforms = (item, u = this.uniforms) => {
       // [GPU HEIGHTMAP] which part of the heightmap; [CDLOD] how stretched
       // [DETAIL NOISE] floats now (was uniform2i / uniform1i)
-      gl.uniform2f(this.uniforms.uChunkOrigin, item.origin[0], item.origin[1]);
-      gl.uniform1f(this.uniforms.uNodeStep, item.step);
-      gl.uniform2f(this.uniforms.uMorphRange, item.morphRange[0], item.morphRange[1]); // [CDLOD]
+      gl.uniform2f(u.uChunkOrigin, item.origin[0], item.origin[1]);
+      gl.uniform1f(u.uNodeStep, item.step);
+      gl.uniform2f(u.uMorphRange, item.morphRange[0], item.morphRange[1]); // [CDLOD]
     };
 
     if (drawMode === 'solid' || drawMode === 'both') {
@@ -1181,6 +1367,52 @@ export class TerrainRenderer {
         gl.drawElements(gl.LINES, item.part.lineCount, gl.UNSIGNED_SHORT, item.part.lineOffset * 2);
         drawCalls++;
       }
+    }
+
+    // =========================================================================
+    // [WATER] The water pass: same nodes, water program, blended on top of the
+    // terrain. depthMask(false): water doesn't write depth (it's see-through),
+    // but still TESTS it, so terrain in front of the water hides it.
+    // =========================================================================
+    if (water && drawMode !== 'wire') {
+      const u = this.waterUniforms;
+      gl.useProgram(this.waterProgram);
+      gl.uniformMatrix4fv(u.uViewProj, false, viewProj);
+      gl.uniform3fv(u.uLodCameraPos, lodCamera);
+      gl.uniform1i(u.uGridSize, this.gridSize);
+      gl.uniform1f(u.uCellSize, this.cellSize);
+      gl.uniform1f(u.uHalfWorld, this.halfWorld);
+      gl.uniform1f(u.uHeightScale, heightScale);
+      gl.uniform1i(u.uUseNormalMap, 1);   // = skip the vertex normals: water makes its own
+      gl.uniform1i(u.uDetailOctaves, 0);
+      gl.uniform1f(u.uSeaLevel, seaLevel);
+      gl.uniform1f(u.uWaterScale, this.waterMap ? (this.waterSize - 1) / (this.gridSize - 1) : 0);
+      gl.uniform3fv(u.uCameraPos, cameraPos);
+      gl.uniform3fv(u.uSunDir, sunDir);
+      gl.uniform3fv(u.uFogColor, fog);
+      gl.uniform1f(u.uFogDensity, 1.0 / worldSize);
+      gl.uniform1f(u.uTime, time);
+      gl.uniform1i(u.uHeightmap, 0);      // textures: same units as the terrain pass
+      gl.uniform1i(u.uShadowMap, 3);
+      gl.uniform1i(u.uShadows, shadows && this.shadows.texture ? 1 : 0);
+      gl.uniform1f(u.uShadowScale, (this.shadows.size - 1) / (this.gridSize - 1));
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D, this.waterMap);
+      gl.uniform1i(u.uWaterMap, 5);
+      gl.activeTexture(gl.TEXTURE0);
+
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); // premultiplied alpha
+      gl.depthMask(false);
+      for (const item of items) {
+        if (!item.hasWater) continue;
+        setItemUniforms(item, u);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, item.triBuffer);
+        gl.drawElements(gl.TRIANGLES, item.part.triCount, gl.UNSIGNED_SHORT, item.part.triOffset * 2);
+        drawCalls++;
+      }
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
     }
 
     gl.bindVertexArray(null);

@@ -1,0 +1,271 @@
+// =============================================================================
+// [WATER] This whole file is new: WHERE the water is (the CPU part).
+// How it looks is the water shader in renderer.js.
+// -----------------------------------------------------------------------------
+// Three kinds of water:
+//
+//   SEA    everything below one level. Just a number: the shader takes
+//          max(water surface, sea level), so the Sea level slider is instant.
+//
+//   LAKES  rain collects in every hollow until it spills over the lowest
+//          point of the rim. "Priority-flood" (Barnes et al., 2014) finds the
+//          spill level of EVERY hollow in one pass:
+//
+//            Start from the map's edge (water can always leave there). Always
+//            continue from the LOWEST cell reached so far (a priority queue).
+//            A neighbour lower than the cell we came from must be in a hollow
+//            that can only drain over this cell, so it fills up to this level.
+//
+//          Like water rising from the edges of the world. "filled - terrain"
+//          is the lake depth.
+//
+//   RIVERS the same flood gives every cell a "receiver": the cell it was
+//          reached from, i.e. where its water drains. Walk the cells from the
+//          last flooded (highest up) to the first, each passing its water to
+//          its receiver, and every cell knows how much land drains through it
+//          ("flow accumulation"). Lots of land = a river. Rivers carve a
+//          channel into the terrain, deeper and wider the more land they drain.
+//
+// The result is a WATER SURFACE MAP (same units as the heightmap, 0..1):
+//   wet cells: the water surface height
+//   dry cells: a little BELOW the lowest ground nearby
+// The renderer draws this surface everywhere, and the depth test hides it
+// where it's below the ground. So shorelines come out exactly where water
+// meets terrain, even between texels, with no extra work.
+//
+// Like erosion, this runs on a working grid (the "simulation grid") and the
+// carving is interpolated back onto the full heightmap.
+// =============================================================================
+
+export const WATER_DEFAULTS = {
+  resolution: 513,
+  lakes: true,
+  lakeMinDepth: 0.002,     // shallower than this (0..1 units) = not a lake, just damp
+  lakeMinArea: 0.0005,     // smaller than this fraction of the map = a puddle: dropped
+  riverThreshold: 0.003,   // a river drains at least this fraction of the map's area
+  riverDepth: 0.012,       // channel depth (0..1 units) at the threshold
+};
+
+// A binary min-heap of cell indices, ordered by key[cell]. The "priority
+// queue" of priority-flood: push/pop in O(log n).
+class MinHeap {
+  constructor(capacity, key) { this.items = new Int32Array(capacity); this.n = 0; this.key = key; }
+  push(i) {
+    const items = this.items, key = this.key;
+    let c = this.n++;
+    while (c > 0) {
+      const p = (c - 1) >> 1;
+      if (key[items[p]] <= key[i]) break;
+      items[c] = items[p]; c = p;
+    }
+    items[c] = i;
+  }
+  pop() {
+    const items = this.items, key = this.key;
+    const top = items[0], last = items[--this.n];
+    let c = 0;
+    for (;;) {
+      let child = 2 * c + 1;
+      if (child >= this.n) break;
+      if (child + 1 < this.n && key[items[child + 1]] < key[items[child]]) child++;
+      if (key[items[child]] >= key[last]) break;
+      items[c] = items[child]; c = child;
+    }
+    items[c] = last;
+    return top;
+  }
+}
+
+function resample(src, srcSize, dstSize) {
+  const dst = new Float32Array(dstSize * dstSize);
+  const scale = (srcSize - 1) / (dstSize - 1);
+  for (let z = 0; z < dstSize; z++) {
+    const sz = z * scale, z0 = Math.min(Math.floor(sz), srcSize - 2), fz = sz - z0;
+    for (let x = 0; x < dstSize; x++) {
+      const sx = x * scale, x0 = Math.min(Math.floor(sx), srcSize - 2), fx = sx - x0;
+      const i = z0 * srcSize + x0;
+      const top = src[i] + (src[i + 1] - src[i]) * fx;
+      const bottom = src[i + srcSize] + (src[i + srcSize + 1] - src[i + srcSize]) * fx;
+      dst[z * dstSize + x] = top + (bottom - top) * fz;
+    }
+  }
+  return dst;
+}
+
+const NEIGHBOURS = [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]];
+
+// heightfield: {size, heights 0..1}. Returns
+//   heights  the heightfield with river channels carved (new array)
+//   water    {size, surface (Float32Array, 0..1 units)} for the renderer
+//   stats
+export function buildWater(heightfield, options = {}) {
+  const o = { ...WATER_DEFAULTS, ...options };
+  const { size, heights } = heightfield;
+  const W = Math.min(o.resolution, size);
+  const terrain = resample(heights, size, W);
+  const cells = W * W;
+
+  // ---- (1) Priority-flood ---------------------------------------------------
+  const filled = Float32Array.from(terrain);
+  const receiver = new Int32Array(cells).fill(-1);   // -1 = drains off the map
+  const order = new Int32Array(cells);                // flood order, low to high
+  const closed = new Uint8Array(cells);
+  const heap = new MinHeap(cells, filled);
+  for (let i = 0; i < W; i++) {                       // the map's edge
+    for (const c of [i, (W - 1) * W + i, i * W, i * W + W - 1]) {
+      if (!closed[c]) { closed[c] = 1; heap.push(c); }
+    }
+  }
+  const EPS = 1e-7; // makes flooded areas slope a tiny bit, so they still drain
+  let count = 0;
+  while (heap.n > 0) {
+    const c = heap.pop();
+    order[count++] = c;
+    const cx = c % W, cz = (c / W) | 0;
+    for (const [dx, dz] of NEIGHBOURS) {
+      const nx = cx + dx, nz = cz + dz;
+      if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
+      const n = nz * W + nx;
+      if (closed[n]) continue;
+      closed[n] = 1;
+      filled[n] = Math.max(filled[n], filled[c] + EPS); // in a hollow? fill it up
+      receiver[n] = c;                                   // its water drains to c
+      heap.push(n);
+    }
+  }
+
+  // ---- (2) Flow accumulation ----------------------------------------------
+  // Every cell gets 1 unit of rain; from the highest (flooded last) down,
+  // each cell hands everything it has to its receiver.
+  const flow = new Float32Array(cells).fill(1);
+  for (let k = cells - 1; k >= 0; k--) {
+    const c = order[k];
+    if (receiver[c] >= 0) flow[receiver[c]] += flow[c];
+  }
+
+  // ---- (3) Water surface, lakes, river channels --------------------------------
+  const surface = new Float32Array(cells).fill(-1);  // -1 = dry (for now)
+  const carve = new Float32Array(cells);
+  const nearest = new Float32Array(cells).fill(Infinity); // distance to the river cell that set the level
+  let lakeCells = 0, riverCells = 0;
+
+  // A cell is "lake" if the flood filled it deep enough. Then group lake
+  // cells into separate lakes (flood fill over neighbours) and drop the tiny
+  // ones: every little pit in the noise would otherwise become a puddle.
+  const isLake = new Uint8Array(cells);
+  if (o.lakes) {
+    for (let i = 0; i < cells; i++) isLake[i] = filled[i] - terrain[i] > o.lakeMinDepth ? 1 : 0;
+    const seen = new Uint8Array(cells), stack = [], members = [];
+    for (let start = 0; start < cells; start++) {
+      if (!isLake[start] || seen[start]) continue;
+      members.length = 0; stack.push(start); seen[start] = 1;
+      while (stack.length) {
+        const c = stack.pop(); members.push(c);
+        const cx = c % W, cz = (c / W) | 0;
+        for (const [dx, dz] of NEIGHBOURS) {
+          const nx = cx + dx, nz = cz + dz;
+          if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
+          const n = nz * W + nx;
+          if (isLake[n] && !seen[n]) { seen[n] = 1; stack.push(n); }
+        }
+      }
+      const keep = members.length >= o.lakeMinArea * cells;
+      for (const c of members) {
+        if (keep) { surface[c] = filled[c]; lakeCells++; } else isLake[c] = 0;
+      }
+    }
+  }
+
+  const threshold = o.riverThreshold * cells;          // in cells of land drained
+  for (let c = 0; c < cells; c++) {
+    if (flow[c] < threshold || isLake[c]) continue;   // in a lake: the lake covers it
+    riverCells++;
+    // Bigger rivers: wider (radius in cells) and deeper.
+    const strength = Math.sqrt(flow[c] / threshold);   // 1 at the threshold
+    const radius = Math.min(1.2 + 0.8 * strength, 8);
+    const depth = o.riverDepth * Math.min(Math.sqrt(strength), 3);
+    const level = terrain[c] - depth * 0.2;            // the water stays inside its banks
+    const cx = c % W, cz = (c / W) | 0, r = Math.ceil(radius);
+    for (let dz = -r; dz <= r; dz++) {
+      for (let dx = -r; dx <= r; dx++) {
+        const nx = cx + dx, nz = cz + dz;
+        if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
+        const d = Math.hypot(dx, dz) / radius;
+        if (d >= 1) continue;
+        const n = nz * W + nx;
+        carve[n] = Math.max(carve[n], depth * (1 - d * d)); // round channel profile
+        // Water level from the NEAREST river cell (not the highest: on a
+        // steep river, an upstream cell's level would flood the banks here).
+        if (d < nearest[n] && !isLake[n]) {
+          nearest[n] = d;
+          surface[n] = level;
+        }
+      }
+    }
+  }
+
+  // ---- (4) Carve the channels into the FULL heightfield --------------------------
+  const carveFull = resample(carve, W, size);
+  const out = new Float32Array(heights.length);
+  for (let i = 0; i < out.length; i++) out[i] = Math.max(0, heights[i] - carveFull[i]);
+
+  // ---- (5) Dry cells: just below the lowest carved ground nearby ---------------
+  // (Lowest of the full-resolution texels around the cell, so the surface
+  // never peeks out between texels.)
+  const step = (size - 1) / (W - 1);
+  const reach = Math.ceil(step) + 1;
+  for (let z = 0; z < W; z++) {
+    for (let x = 0; x < W; x++) {
+      const i = z * W + x;
+      if (surface[i] >= 0) continue;
+      const gx = Math.round(x * step), gz = Math.round(z * step);
+      let lo = Infinity;
+      for (let dz = -reach; dz <= reach; dz += Math.max(1, reach >> 1)) {
+        for (let dx = -reach; dx <= reach; dx += Math.max(1, reach >> 1)) {
+          const sx = Math.min(Math.max(gx + dx, 0), size - 1), sz = Math.min(Math.max(gz + dz, 0), size - 1);
+          lo = Math.min(lo, out[sz * size + sx]);
+        }
+      }
+      surface[i] = lo - 0.02;
+    }
+  }
+
+  return {
+    heights: out,
+    water: { size: W, surface },
+    stats: { lakeCells, riverCells, resolution: W },
+  };
+}
+
+// Highest water surface inside every quadtree node (same layout as
+// cdlod.js's maxH), so node boxes include the water and nodes without
+// visible water can skip the water pass. tree: from buildQuadtree.
+export function buildWaterBounds(water, tree, gridSize) {
+  const { size: W, surface } = water;
+  const { N, levelCount, leavesPerSide } = tree;
+  const scale = (W - 1) / (gridSize - 1);
+  const waterMax = [new Float32Array(leavesPerSide * leavesPerSide)];
+  for (let nz = 0; nz < leavesPerSide; nz++) {
+    for (let nx = 0; nx < leavesPerSide; nx++) {
+      const x0 = Math.floor(nx * N * scale), x1 = Math.min(Math.ceil((nx + 1) * N * scale), W - 1);
+      const z0 = Math.floor(nz * N * scale), z1 = Math.min(Math.ceil((nz + 1) * N * scale), W - 1);
+      let hi = -Infinity;
+      for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) hi = Math.max(hi, surface[z * W + x]);
+      waterMax[0][nz * leavesPerSide + nx] = hi;
+    }
+  }
+  for (let L = 1; L < levelCount; L++) {
+    const per = leavesPerSide >> L, childPer = per * 2;
+    waterMax[L] = new Float32Array(per * per);
+    for (let nz = 0; nz < per; nz++) {
+      for (let nx = 0; nx < per; nx++) {
+        let hi = -Infinity;
+        for (let q = 0; q < 4; q++) {
+          hi = Math.max(hi, waterMax[L - 1][(nz * 2 + (q >> 1)) * childPer + nx * 2 + (q & 1)]);
+        }
+        waterMax[L][nz * per + nx] = hi;
+      }
+    }
+  }
+  return waterMax;
+}
