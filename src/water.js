@@ -144,7 +144,8 @@ export function buildWater(heightfield, options = {}) {
   }
 
   // ---- (3) Water surface, lakes, river channels --------------------------------
-  const surface = new Float32Array(cells).fill(-1);  // -1 = dry (for now)
+  const DRY = -1e9, LOW = -2e9;                       // markers: not water (yet) / below nearby water
+  const surface = new Float32Array(cells).fill(DRY);
   const carve = new Float32Array(cells);
   const nearest = new Float32Array(cells).fill(Infinity); // distance to the river cell that set the level
   let lakeCells = 0, riverCells = 0;
@@ -196,9 +197,12 @@ export function buildWater(heightfield, options = {}) {
         carve[n] = Math.max(carve[n], depth * (1 - d * d)); // round channel profile
         // Water level from the NEAREST river cell (not the highest: on a
         // steep river, an upstream cell's level would flood the banks here).
+        // ... and never above this cell's own (uncarved) ground: on a
+        // hillside, the downhill bank is lower than the river, and water
+        // there would float in the air.
         if (d < nearest[n] && !isLake[n]) {
           nearest[n] = d;
-          surface[n] = level;
+          surface[n] = Math.min(level, terrain[n] - depth * 0.05);
         }
       }
     }
@@ -209,15 +213,25 @@ export function buildWater(heightfield, options = {}) {
   const out = new Float32Array(heights.length);
   for (let i = 0; i < out.length; i++) out[i] = Math.max(0, heights[i] - carveFull[i]);
 
-  // ---- (5) Dry cells: just below the lowest carved ground nearby ---------------
-  // (Lowest of the full-resolution texels around the cell, so the surface
-  // never peeks out between texels.)
+  // ---- (5) Dry cells -----------------------------------------------------------
+  // The renderer interpolates the surface between cells. If a dry cell next
+  // to a lake simply sat below the ground, the surface would TILT down across
+  // the last cell before the shore: a slanted, jagged sheet of water wherever
+  // the shore is lower than that sheet. So instead, the water level SPREADS
+  // outwards over dry land (breadth-first from all wet cells at once), as
+  // long as the ground there is above it (then the terrain hides it). The
+  // surface stays flat right up to the shore, and the shoreline is exactly
+  // where that flat surface meets the terrain.
+  // Only where the ground is LOWER than the nearby water (downhill of a river)
+  // does a cell get a value safely below the ground.
+  //
+  // "Ground" = the lowest full-resolution texel around the cell, so the
+  // surface never peeks out between texels.
   const step = (size - 1) / (W - 1);
   const reach = Math.ceil(step) + 1;
+  const lowestGround = new Float32Array(cells);
   for (let z = 0; z < W; z++) {
     for (let x = 0; x < W; x++) {
-      const i = z * W + x;
-      if (surface[i] >= 0) continue;
       const gx = Math.round(x * step), gz = Math.round(z * step);
       let lo = Infinity;
       for (let dz = -reach; dz <= reach; dz += Math.max(1, reach >> 1)) {
@@ -226,13 +240,37 @@ export function buildWater(heightfield, options = {}) {
           lo = Math.min(lo, out[sz * size + sx]);
         }
       }
-      surface[i] = lo - 0.02;
+      lowestGround[z * W + x] = lo;
     }
+  }
+  const wet = new Uint8Array(cells);
+  const queue = new Int32Array(cells);
+  let head = 0, tail = 0;
+  for (let i = 0; i < cells; i++) if (surface[i] !== DRY) { wet[i] = 1; queue[tail++] = i; }
+  const MARGIN = 0.001;  // spread only where the ground is clearly above the water
+  while (head < tail) {
+    const c = queue[head++];
+    const cx = c % W, cz = (c / W) | 0;
+    for (const [dx, dz] of NEIGHBOURS) {
+      const nx = cx + dx, nz = cz + dz;
+      if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
+      const n = nz * W + nx;
+      if (surface[n] !== DRY) continue;                    // already set
+      if (lowestGround[n] > surface[c] + MARGIN) {
+        surface[n] = surface[c];                           // same level, hidden under ground
+        queue[tail++] = n;
+      } else {
+        surface[n] = LOW;                                  // lower ground: below-ground later
+      }
+    }
+  }
+  for (let i = 0; i < cells; i++) {
+    if (surface[i] === DRY || surface[i] === LOW) surface[i] = lowestGround[i] - 0.02;
   }
 
   return {
     heights: out,
-    water: { size: W, surface },
+    water: { size: W, surface, wet },  // wet: real water (for the node bounds)
     stats: { lakeCells, riverCells, resolution: W },
   };
 }
@@ -250,7 +288,8 @@ export function buildWaterBounds(water, tree, gridSize) {
       const x0 = Math.floor(nx * N * scale), x1 = Math.min(Math.ceil((nx + 1) * N * scale), W - 1);
       const z0 = Math.floor(nz * N * scale), z1 = Math.min(Math.ceil((nz + 1) * N * scale), W - 1);
       let hi = -Infinity;
-      for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) hi = Math.max(hi, surface[z * W + x]);
+      // Only REAL water counts (the level spread under dry land is hidden).
+      for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) if (water.wet[z * W + x]) hi = Math.max(hi, surface[z * W + x]);
       waterMax[0][nz * leavesPerSide + nx] = hi;
     }
   }

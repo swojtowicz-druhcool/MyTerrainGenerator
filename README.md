@@ -102,7 +102,23 @@ explanation; the water shaders are in `src/renderer.js`.
 nodes, with the terrain's vertex shader compiled with `#define WATER`, so the
 surface follows the water map (same LOD, same morphing, no cracks). The **depth
 test draws the shorelines**: wherever the surface is below the ground, the
-terrain hides it. The fragment shader does:
+terrain hides it.
+
+Getting shorelines clean took two rules (the first version had jagged,
+"rising" walls of water along the shores):
+
+* **Keep the surface flat up to the shore.** Dry cells near water get the
+  same water level (spread outwards breadth-first, only over ground that's
+  higher). Otherwise the surface interpolates *down* across the last cell
+  before the shore and shows up as tilted sheets.
+* **Never far above the terrain mesh where there's no water:** the vertex
+  shader uses `max(water level, ground − small gap)` with the *same* ground
+  height as the terrain at that vertex. Same triangles, always below: no
+  spikes, even on coarse LOD nodes where a vertex lands in a narrow river.
+  River levels are also capped at each bank's own height, so water can't
+  float on the downhill side of a hillside river.
+
+The fragment shader does:
 
 * **depth** = surface minus the heightmap below, so shallow water is clear and
   deep water is dark, **blended** over the terrain (premultiplied alpha, no depth writes)

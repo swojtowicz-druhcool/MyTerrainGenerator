@@ -229,8 +229,19 @@ vec3 positionAt(vec2 t) {
 #ifdef WATER
   // [WATER] The water pass: same grid, same LOD and morphing, but the height
   // is the WATER SURFACE: the water map (bilinear, like heightBetween) or the
-  // sea, whichever is higher. Where it's below the ground, the depth test
-  // hides it; that's what draws the shorelines.
+  // sea, whichever is higher.
+  //
+  // ...but never more than a small gap BELOW the terrain at this same vertex:
+  //     water = max(water level, ground - gap)
+  // Where there is no water, the surface then sits just under the terrain
+  // mesh at EVERY vertex, so with the same triangles it can never poke out,
+  // even on coarse LOD nodes where a vertex lands in a narrow river and its
+  // neighbours don't (that used to make thin spikes of water). Lakes stay
+  // flat (their level is above the ground), and the depth test draws the
+  // shorelines where the flat water meets the terrain.
+  // The gap grows with distance: the depth buffer gets less precise far away.
+  float ground = heightBetween(t) + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
+  float gap = 0.3 + d * 0.003;
   vec2 w = t * uWaterScale;
   int size = textureSize(uWaterMap, 0).x;
   ivec2 i = ivec2(floor(w));
@@ -238,7 +249,8 @@ vec3 positionAt(vec2 t) {
   ivec2 hi = ivec2(size - 1);
   float a = texelFetch(uWaterMap, min(i, hi), 0).r,               b = texelFetch(uWaterMap, min(i + ivec2(1, 0), hi), 0).r;
   float c = texelFetch(uWaterMap, min(i + ivec2(0, 1), hi), 0).r, e = texelFetch(uWaterMap, min(i + ivec2(1, 1), hi), 0).r;
-  p.y = max(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), uSeaLevel) * uHeightScale;
+  float level = max(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), uSeaLevel) * uHeightScale;
+  p.y = max(level, ground - gap);
 #else
   p.y = heightBetween(t) + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
 #endif
@@ -614,8 +626,12 @@ float terrainHeight(vec2 t) {        // bilinear heightmap, metres
 
 void main() {
   vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
-  float depth = vWorldPos.y - terrainHeight(texel);   // metres of water here
-  if (depth <= 0.0) discard;                           // (the depth test usually got it already)
+  // Metres of water here. The terrain mesh (LOD, detail noise) isn't exactly
+  // this bilinear heightmap, so near the shore this can be a bit off, even
+  // negative. So it only sets how see-through the water is; whether water is
+  // visible at all is the depth test's job (cutting by this value made the
+  // shoreline ragged).
+  float depth = max(vWorldPos.y - terrainHeight(texel), 0.05);
 
   // --- Waves: moving noise slopes, 3 sizes (metres), fading when < 2 pixels ---
   vec2 p = vWorldPos.xz;
@@ -771,7 +787,8 @@ export class TerrainRenderer {
     this.waterUniforms = {};
     for (const name of ['uViewProj', 'uChunkOrigin', 'uNodeStep', 'uMorphRange', 'uLodCameraPos',
                         'uGridSize', 'uCellSize', 'uHalfWorld', 'uHeightScale', 'uUseNormalMap',
-                        'uDetailOctaves', 'uHeightmap', 'uWaterMap', 'uWaterScale', 'uSeaLevel',
+                        'uDetailOctaves', 'uDetailAmplitude', 'uDetailFade', // the same ground as the terrain
+                        'uHeightmap', 'uWaterMap', 'uWaterScale', 'uSeaLevel',
                         'uCameraPos', 'uSunDir', 'uFogColor', 'uFogDensity', 'uTime',
                         'uShadows', 'uShadowMap', 'uShadowScale']) {
       this.waterUniforms[name] = gl.getUniformLocation(this.waterProgram, name);
@@ -1384,7 +1401,10 @@ export class TerrainRenderer {
       gl.uniform1f(u.uHalfWorld, this.halfWorld);
       gl.uniform1f(u.uHeightScale, heightScale);
       gl.uniform1i(u.uUseNormalMap, 1);   // = skip the vertex normals: water makes its own
-      gl.uniform1i(u.uDetailOctaves, 0);
+      // The same detail noise as the terrain: the water needs the same ground.
+      gl.uniform1i(u.uDetailOctaves, detailOctaves);
+      gl.uniform1f(u.uDetailAmplitude, detailAmplitude);
+      gl.uniform2fv(u.uDetailFade, detailFade);
       gl.uniform1f(u.uSeaLevel, seaLevel);
       gl.uniform1f(u.uWaterScale, this.waterMap ? (this.waterSize - 1) / (this.gridSize - 1) : 0);
       gl.uniform3fv(u.uCameraPos, cameraPos);
