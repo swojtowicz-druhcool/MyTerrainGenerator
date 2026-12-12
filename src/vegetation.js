@@ -1,4 +1,25 @@
 // =============================================================================
+// [TREE SHADOWS] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: trees were lit by the terrain's shadow map, which only knows the
+//   heightmap (shadows.js marches over it): hills shadowed trees, but trees
+//   shadowed nothing.
+// NOW: a classic SHADOW MAP for the trees, rendered from the sun:
+//   1. drawShadows(): look at the trees FROM THE SUN with an orthographic
+//      camera (the sun is so far away its rays are parallel) centred on
+//      the player, and draw them with a depth-only program into a depth
+//      texture (2048 x 2048). Each texel = the distance from the sun to the
+//      first tree in that direction.
+//   2. treeShadow(p) (TREE_SHADOW_GLSL, used by the terrain, trees and
+//      grass): transform the pixel's position the same way; if the depth
+//      texture holds something NEARER the sun than the pixel, a tree is in
+//      between: shadow. 3 x 3 samples with hardware comparison
+//      (sampler2DShadow) soften the edges.
+//   The square is snapped to whole texels as the camera moves, otherwise
+//   the shadow edges would crawl ("shimmer").
+// =============================================================================
+//
+// =============================================================================
 // [VEGETATION] This whole file is new: forests and grass.
 // -----------------------------------------------------------------------------
 // A 32 km world with a forest every few metres holds MILLIONS of trees. We
@@ -73,6 +94,30 @@ float forestDensity(vec2 xz, float h01, float ny) {
 // How much of the forest is broadleaf (low) rather than conifer (high).
 float broadleafShare(float h01, vec2 xz) {
   return 1.0 - smoothstep(0.1, 0.25, h01 + 0.05 * gradientNoise(xz / 700.0 + 5.0).x);
+}
+`;
+
+// ---- [TREE SHADOWS] Shared GLSL: is a tree between this point and the sun? --
+export const TREE_SHADOW_GLSL = `
+uniform bool uTreeShadows;
+uniform highp sampler2DShadow uTreeShadowMap;
+uniform mat4 uTreeShadowMatrix;   // world -> the sun's view (-1..1)
+uniform float uTreeShadowDepth;   // metres covered by depth 0..1
+// 1 = in the sun, 0 = behind a tree. bias (metres) keeps a surface from
+// shadowing itself (its own depth, rounded, can be a little nearer).
+float treeShadow(vec3 p, float bias) {
+  if (!uTreeShadows) return 1.0;
+  vec3 s = (uTreeShadowMatrix * vec4(p, 1.0)).xyz * 0.5 + 0.5;
+  if (any(lessThan(s, vec3(0.0))) || any(greaterThan(s, vec3(1.0)))) return 1.0;
+  s.z -= bias / uTreeShadowDepth;
+  vec2 texel = 1.0 / vec2(textureSize(uTreeShadowMap, 0));
+  float lit = 0.0;
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++)
+      lit += texture(uTreeShadowMap, vec3(s.xy + vec2(x, y) * texel, s.z));
+  // Fade out at the square's edge (no hard line where the map ends).
+  float edge = max(abs(s.x - 0.5), abs(s.y - 0.5)) * 2.0;
+  return mix(lit / 9.0, 1.0, smoothstep(0.85, 1.0, edge));
 }
 `;
 
@@ -329,6 +374,7 @@ uniform bool uFilmic;
 uniform float uSnowCover;
 ${ATMOSPHERE_GLSL}
 ${CLOUD_GLSL}
+${TREE_SHADOW_GLSL}
 in vec3 vWorldPos;
 in vec3 vNormal;
 in vec3 vColor;
@@ -349,6 +395,7 @@ void main() {
   float sunVisible = 1.0;
   if (uShadows) sunVisible = texture(uShadowMap, (texel * uShadowScale + 0.5) / vec2(textureSize(uShadowMap, 0))).r;
   sunVisible *= cloudShadow(vWorldPos, uSunDir);
+  sunVisible *= treeShadow(vWorldPos, 2.5); // [TREE SHADOWS] other trees (and itself: the far side)
   float diffuse = max(dot(n, uSunDir) * 0.6 + 0.4, 0.0) * sunVisible * vShade;
   float skyVisible = uUseAO ? texture(uAO, (texel * uAOScale + 0.5) / vec2(textureSize(uAO, 0))).r : 1.0;
   float ambient = (0.5 + 0.5 * n.y) * skyVisible * vShade;
@@ -369,6 +416,16 @@ void main() {
   outColor = vec4(uFilmic ? filmic(color) : color, 1.0);
 }
 `;
+
+// ---- [TREE SHADOWS] Depth only: the depth buffer is all the shadow map needs.
+const DEPTH_FRAGMENT_SHADER = `#version 300 es
+precision mediump float;
+out vec4 outColor;
+void main() { outColor = vec4(1.0); } // (no colour attachment: discarded)
+`;
+export const TREE_SHADOW_SIZE = 2048;     // texels per side
+export const TREE_SHADOW_UNIT = 9;        // texture unit (0-8 are the terrain's)
+const SHADOW_DEPTH = 8000;                // metres of depth range (tall terrain, low sun)
 
 // ---- The mesh: 8 rings x 8 vertices, 7 bands of quads between them ---------
 function buildTreeMesh() {
@@ -401,7 +458,8 @@ const UNIFORMS = ['uViewProj', 'uCameraPos', 'uGrid', 'uSpacing', 'uTime', 'uWin
   'uWaterMap', 'uWaterScale', 'uSeaLevel',
   'uSunDir', 'uShadows', 'uShadowMap', 'uShadowScale', 'uUseAO', 'uAO', 'uAOScale',
   'uFogColor', 'uFogDensity', 'uDaylight', 'uFilmic', 'uSnowCover',
-  'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky', 'uOvercast', 'uFlash'];
+  'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky', 'uOvercast', 'uFlash',
+  'uTreeShadows', 'uTreeShadowMap', 'uTreeShadowMatrix', 'uTreeShadowDepth']; // [TREE SHADOWS]
 
 export const TREE_SPACING = 12;   // metres per cell
 export const GRASS_SPACING = 0.5;
@@ -410,10 +468,10 @@ export const GRASS_GRID = 128;    // 64 m across
 export class Vegetation {
   constructor(gl, { ATMOSPHERE_GLSL, CLOUD_GLSL, CLOUD_UNIFORMS, DETAIL_GLSL }) {
     this.gl = gl;
-    const make = (vs) => {
+    const make = (vs, fs = PLANT_FRAGMENT_SHADER(ATMOSPHERE_GLSL, CLOUD_GLSL)) => { // [TREE SHADOWS] fs
       const p = gl.createProgram();
       gl.attachShader(p, compile(gl, gl.VERTEX_SHADER, vs));
-      gl.attachShader(p, compile(gl, gl.FRAGMENT_SHADER, PLANT_FRAGMENT_SHADER(ATMOSPHERE_GLSL, CLOUD_GLSL)));
+      gl.attachShader(p, compile(gl, gl.FRAGMENT_SHADER, fs));
       gl.linkProgram(p);
       if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
       const u = {};
@@ -422,6 +480,28 @@ export class Vegetation {
     };
     this.tree = make(TREE_VERTEX_SHADER(DETAIL_GLSL));
     this.grass = make(GRASS_VERTEX_SHADER(DETAIL_GLSL));
+    // [TREE SHADOWS] The same trees, depth only, for the view from the sun.
+    this.treeDepth = make(TREE_VERTEX_SHADER(DETAIL_GLSL), DEPTH_FRAGMENT_SHADER);
+    // A depth texture (no colour) to render into, read with comparison:
+    // texture(sampler2DShadow, (x, y, depth)) = 1 if depth <= stored, else 0,
+    // and LINEAR filtering blends 4 such answers (free soft edges).
+    this.shadowTexture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.shadowTexture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, TREE_SHADOW_SIZE, TREE_SHADOW_SIZE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.shadowFb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.shadowTexture, 0);
+    gl.drawBuffers([gl.NONE]);
+    gl.readBuffer(gl.NONE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.shadowMatrix = null; // null = no tree shadows this frame
 
     const mesh = buildTreeMesh();
     this.treeIndexCount = mesh.indices.length;
@@ -442,10 +522,78 @@ export class Vegetation {
 
   // s: everything the shaders need (see renderer.js). The textures are
   // already bound by the terrain pass, on the units given in s.units.
-  draw(s) {
+  // [TREE SHADOWS] Render the trees' depth as seen from the sun (call
+  // before the scene: it uses its own framebuffer). s as for draw(), plus
+  // the textures bound on s.units. Returns false if there's no sun to cast them.
+  drawShadows(s) {
     const gl = this.gl;
-    this.stats = { treeInstances: 0, grassInstances: 0, treeTriangles: this.treeIndexCount / 3 };
-    const setCommon = ({ u }) => {
+    this.shadowMatrix = null;
+    const L = s.lightDir;
+    if (!s.trees || L[1] < 0.03) return false;
+    // The sun's camera: axes r, u across the square, L towards the sun.
+    const len = (v) => Math.hypot(v[0], v[1], v[2]);
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let r = cross([0, 1, 0], L);
+    if (len(r) < 1e-3) r = [1, 0, 0];
+    r = r.map((v) => v / len(r));
+    const u = cross(L, r);
+    // Half-size of the square: the trees' ring, plus room for their shadows.
+    const E = s.treeDistance + 60;
+    const texel = 2 * E / TREE_SHADOW_SIZE;
+    // Centre on the camera, SNAPPED to whole texels (no shimmering edges).
+    const cx = Math.round(dot(s.cameraPos, r) / texel) * texel;
+    const cy = Math.round(dot(s.cameraPos, u) / texel) * texel;
+    const cz = dot(s.cameraPos, L);
+    const D = SHADOW_DEPTH / 2;
+    // Orthographic: clip = ((p.r - cx)/E, (p.u - cy)/E, -(p.L - cz)/D).
+    // Column-major, like every matrix here: m[col * 4 + row].
+    const m = new Float32Array([
+      r[0] / E, u[0] / E, -L[0] / D, 0,
+      r[1] / E, u[1] / E, -L[1] / D, 0,
+      r[2] / E, u[2] / E, -L[2] / D, 0,
+      -cx / E, -cy / E, cz / D, 1,
+    ]);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFb);
+    gl.viewport(0, 0, TREE_SHADOW_SIZE, TREE_SHADOW_SIZE);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(1.5, 2.0);   // push depths back a little: less self-shadowing "acne"
+    const grid = Math.ceil(2 * s.treeDistance / TREE_SPACING);
+    gl.useProgram(this.treeDepth.p);
+    this.setCommon(this.treeDepth, { ...s, viewProj: m });
+    gl.uniform1i(this.treeDepth.u.uGrid, grid);
+    gl.uniform1f(this.treeDepth.u.uSpacing, TREE_SPACING);
+    gl.bindVertexArray(this.treeVao);
+    gl.drawElementsInstanced(gl.TRIANGLES, this.treeIndexCount, gl.UNSIGNED_SHORT, 0, grid * grid);
+    gl.bindVertexArray(null);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.enable(gl.CULL_FACE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+    this.shadowMatrix = m;
+    return true;
+  }
+
+  // [TREE SHADOWS] The shadow uniforms of any program with TREE_SHADOW_GLSL
+  // (the terrain's too). Binds the depth texture on TREE_SHADOW_UNIT.
+  setShadowUniforms(u) {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0 + TREE_SHADOW_UNIT);
+    gl.bindTexture(gl.TEXTURE_2D, this.shadowTexture);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1i(u.uTreeShadowMap, TREE_SHADOW_UNIT);
+    gl.uniform1i(u.uTreeShadows, this.shadowMatrix ? 1 : 0);
+    if (this.shadowMatrix) gl.uniformMatrix4fv(u.uTreeShadowMatrix, false, this.shadowMatrix);
+    gl.uniform1f(u.uTreeShadowDepth, SHADOW_DEPTH);
+  }
+
+  // Uniforms shared by the tree, grass and depth programs.
+  setCommon({ u }, s) {
+    const gl = this.gl;
+    {
       gl.uniformMatrix4fv(u.uViewProj, false, s.viewProj);
       gl.uniform3fv(u.uCameraPos, s.cameraPos);
       gl.uniform1f(u.uTime, s.time % 10000);
@@ -481,7 +629,14 @@ export class Vegetation {
       gl.uniform1i(u.uAO, t.ao);
       s.setAtmosphere(u);
       s.setClouds(u);
-    };
+      this.setShadowUniforms(u); // [TREE SHADOWS]
+    }
+  }
+
+  draw(s) {
+    const gl = this.gl;
+    this.stats = { treeInstances: 0, grassInstances: 0, treeTriangles: this.treeIndexCount / 3 };
+    const setCommon = (program) => this.setCommon(program, s);
 
     gl.disable(gl.CULL_FACE); // leaves and blades: both sides (the shader flips the normal)
     if (s.trees) {

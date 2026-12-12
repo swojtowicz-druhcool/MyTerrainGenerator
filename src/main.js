@@ -793,6 +793,7 @@ function frame(now) {
     (params.shadows ? `shadow map ${r.shadowSize}², rebuilt ${shadowRebuilds}×\n` : '') +
     (params.atmosphere ? `sky texture 128×64, rebuilt ${skyRebuilds}×\n` : '') + // [ATMOSPHERE]
     (params.ao ? `ao map     ${r.aoSize}², rebuilt ${aoRebuilds}×\n` : '') + // [MATERIALS+LIGHT]
+    (r.treeShadows ? `tree shadow 2048² map, drawn every frame\n` : '') + // [TREE SHADOWS]
     (r.vegetation ? `vegetation ${r.vegetation.treeInstances.toLocaleString()} tree + ${r.vegetation.grassInstances.toLocaleString()} grass instances (${(r.vegetation.treeInstances ? 1 : 0) + (r.vegetation.grassInstances ? 1 : 0)} draws)\n` : '') + // [VEGETATION]
     (r.cloudImage ? `clouds     ${r.cloudImage[0]}×${r.cloudImage[1]} image\n` : '') + // [CLOUDS]
     (params.clock ? `light      ${r.lightIsMoon ? 'moon' : 'sun'}\n` : '') + // [DAY/NIGHT]

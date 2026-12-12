@@ -237,6 +237,18 @@
 // =============================================================================
 //
 // =============================================================================
+// [TREE SHADOWS] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: only the terrain cast shadows (shadows.js, from the heightmap).
+// NOW: with Shadows and Trees on, before the scene: the trees are drawn
+//   from the sun into their own depth texture (vegetation.js
+//   drawShadows()). The terrain shader multiplies its sunlight by
+//   treeShadow() (TREE_SHADOW_GLSL) like it does by the cloud shadow; the
+//   trees and grass do the same. The tree/grass state object is built
+//   before the shadow pass now, and reused when drawing them.
+// =============================================================================
+//
+// =============================================================================
 // [SHORE FIX] What changed in this file
 // -----------------------------------------------------------------------------
 // BEFORE: the water vertex shader blended the water map's 4 nearest cells,
@@ -272,7 +284,7 @@ import { Clouds, CLOUD_GLSL, CLOUD_UNIFORMS } from './clouds.js'; // [CLOUDS]
 import { mainLight, anglesOf, sunFromAngles } from './daynight.js'; // [DAY/NIGHT]
 import { Precipitation, WEATHER_GLSL } from './weather.js'; // [WEATHER]
 import { TerrainAO } from './ao.js'; // [MATERIALS+LIGHT]
-import { Vegetation, VEGETATION_GLSL } from './vegetation.js'; // [VEGETATION]
+import { Vegetation, VEGETATION_GLSL, TREE_SHADOW_GLSL } from './vegetation.js'; // [VEGETATION] [TREE SHADOWS] TREE_SHADOW_GLSL
 import { DETAIL_GLSL, DETAIL_WAVELENGTH, MAX_DETAIL_OCTAVES, EXTRA_NORMAL_OCTAVES, detailBound } from './detail.js'; // [DETAIL NOISE]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
@@ -532,6 +544,8 @@ ${CLOUD_GLSL}
 ${DETAIL_GLSL}
 // [VEGETATION] forestDensity(), broadleafShare(): see vegetation.js.
 ${VEGETATION_GLSL}
+// [TREE SHADOWS] treeShadow(): the trees' shadow map, see vegetation.js.
+${TREE_SHADOW_GLSL}
 uniform bool uVegetation;   // [VEGETATION] forests on the ground at all
 uniform bool uTreesDrawn;   // [VEGETATION] instanced trees near the camera (canopy colour only beyond)
 
@@ -887,6 +901,7 @@ void main() {
     sunVisible = texture(uShadowMap, uv).r;  // [WEATHER] was diffuse *= ...
   }
   sunVisible *= cloudShadow(vWorldPos, uSunDir); // [CLOUDS] less sun under a cloud
+  sunVisible *= treeShadow(vWorldPos, 1.0);      // [TREE SHADOWS] trees cast shadows on the ground
   diffuse *= sunVisible;
   // [ATMOSPHERE] BEFORE: always the fixed colours of the "else" branch.
   // NOW: sunlight coloured by the air it crossed, ambient = the average sky.
@@ -1237,6 +1252,7 @@ export class TerrainRenderer {
                         'uSeaLevel', 'uWaterMap', 'uWaterScale',
                         ...WEATHER_UNIFORMS, // [WEATHER]
                         'uVegetation', 'uTreesDrawn', 'uForestCover', 'uTreeLine', 'uTreeDistance', // [VEGETATION]
+                        'uTreeShadows', 'uTreeShadowMap', 'uTreeShadowMatrix', 'uTreeShadowDepth', // [TREE SHADOWS]
                         ...CLOUD_UNIFORMS]) { // [CLOUDS]
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
@@ -1806,6 +1822,40 @@ export class TerrainRenderer {
       coverage: cloudCoverage, sigma: cloudDensity,
       offset: [(windTravel * 0.8) % wrap, 0, (windTravel * 0.6) % wrap],
     };
+    // =========================================================================
+    // [VEGETATION] Everything the tree/grass shaders need (built here now:
+    // [TREE SHADOWS] the shadow pass below needs it before the scene).
+    // =========================================================================
+    const vegState = {
+      viewProj, cameraPos, time, wind: Math.max(1.5, 0.25 * weather.wind), // ground wind (m/s), as for the rain
+      forestCover, treeLine, treeDistance, trees: trees && drawMode !== 'wire',
+      grass: grass && drawMode !== 'wire' && lodCameraHeight < 60, // grass only matters when you're low
+      gridSize: this.gridSize, cellSize: this.cellSize, halfWorld: this.halfWorld, heightScale,
+      detailAmplitude, detailOctaves, detailFade, lodCamera,
+      waterScale: water && this.waterMap ? (this.waterSize - 1) / (this.gridSize - 1) : 0, seaLevel: water ? seaLevel : -1,
+      lightDir, shadows: shadows && !!this.shadows.texture, shadowScale: (this.shadows.size - 1) / (this.gridSize - 1),
+      useAO: ao && !!this.ao.texture, aoScale: (this.ao.size - 1) / (this.gridSize - 1),
+      fog, fogDensity: 1.0 / worldSize, daylight, filmic, snowCover: weather.snowCover,
+      units: { heightmap: 0, normalMap: 1, shadowMap: 3, waterMap: 5, ao: 8 },
+      setAtmosphere: (u) => {
+        if (atmosphere) this.atmosphere.setUniforms(u, true);
+        else { gl.uniform1i(u.uAtmosphere, 0); gl.uniform1f(u.uFlash, weather.flash); }
+      },
+      setClouds: (u) => { if (this.clouds.noise) this.clouds.setUniforms(u, cloudSettings); },
+    };
+    // [TREE SHADOWS] The trees seen from the sun, into their shadow map.
+    // Its own framebuffer, so before the scene; it needs the heightmap,
+    // normal map and water map, which the terrain pass binds only later.
+    this.vegetation.shadowMatrix = null;
+    let treeShadows = false;
+    if (vegetation && shadows && vegState.trees) {
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.heightmap);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.normalMap);
+      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, this.waterMap);
+      gl.activeTexture(gl.TEXTURE0);
+      treeShadows = this.vegetation.drawShadows(vegState);
+    }
+
     if (cloudSettings.enabled) {
       this.clouds.beginScene(cloudResolution);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -1908,6 +1958,7 @@ export class TerrainRenderer {
     gl.uniform1f(this.uniforms.uForestCover, forestCover);
     gl.uniform1f(this.uniforms.uTreeLine, treeLine);
     gl.uniform1f(this.uniforms.uTreeDistance, treeDistance);
+    this.vegetation.setShadowUniforms(this.uniforms); // [TREE SHADOWS]
 
     // [GPU HEIGHTMAP] BEFORE: each chunk bound its own VAO inside the loop.
     // NOW: every chunk uses the same grid, so bind it once for all of them.
@@ -1991,23 +2042,7 @@ export class TerrainRenderer {
     // =========================================================================
     let vegetationStats = null;
     if (vegetation && drawMode !== 'wire' && (trees || grass)) {
-      const s = {
-        viewProj, cameraPos, time, wind: Math.max(1.5, 0.25 * weather.wind), // ground wind (m/s), as for the rain
-        forestCover, treeLine, treeDistance, trees,
-        grass: grass && lodCameraHeight < 60, // grass only matters when you're low
-        gridSize: this.gridSize, cellSize: this.cellSize, halfWorld: this.halfWorld, heightScale,
-        detailAmplitude, detailOctaves, detailFade, lodCamera,
-        waterScale: water && this.waterMap ? (this.waterSize - 1) / (this.gridSize - 1) : 0, seaLevel: water ? seaLevel : -1,
-        lightDir, shadows: shadows && !!this.shadows.texture, shadowScale: (this.shadows.size - 1) / (this.gridSize - 1),
-        useAO, aoScale: (this.ao.size - 1) / (this.gridSize - 1),
-        fog, fogDensity: 1.0 / worldSize, daylight, filmic, snowCover: weather.snowCover,
-        units: { heightmap: 0, normalMap: 1, shadowMap: 3, waterMap: 5, ao: 8 },
-        setAtmosphere: (u) => {
-          if (atmosphere) this.atmosphere.setUniforms(u, true);
-          else { gl.uniform1i(u.uAtmosphere, 0); gl.uniform1f(u.uFlash, weather.flash); }
-        },
-        setClouds: (u) => { if (this.clouds.noise) this.clouds.setUniforms(u, cloudSettings); },
-      };
+      const s = vegState; // [TREE SHADOWS] built above, before the shadow pass
       this.vegetation.draw(s);
       gl.enable(gl.CULL_FACE); // (vegetation draws both sides of its triangles)
       vegetationStats = this.vegetation.stats;
@@ -2119,6 +2154,7 @@ export class TerrainRenderer {
       particles: this.precipitation.count, // [WEATHER]
       aoRebuilt, aoSize: this.ao.size, // [MATERIALS+LIGHT]
       vegetation: vegetationStats, // [VEGETATION]
+      treeShadows, // [TREE SHADOWS] true if the trees' shadow map was drawn this frame
     };
   }
 
