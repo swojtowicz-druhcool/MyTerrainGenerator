@@ -2097,7 +2097,7 @@ export class TerrainRenderer {
       this.vegetation.draw(s);
       gl.enable(gl.CULL_FACE); // (vegetation draws both sides of its triangles)
       vegetationStats = this.vegetation.stats;
-      drawCalls += (s.trees ? 1 : 0) + (s.grass ? 1 : 0);
+      drawCalls += (s.trees ? 2 : 0) + (s.grass ? 1 : 0); // [LEAF CARDS] trees + cards
       gl.bindVertexArray(this.gridVao);
     }
 

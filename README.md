@@ -92,6 +92,38 @@ Tagged **`[CAMERA STATS]`**. The stats show the camera as
 the clipboard. Paste it into the browser console to come back to exactly that
 view, which is handy for reporting a bug.
 
+## Leaf cards (done)
+
+Every change is tagged **`[LEAF CARDS]`** (in `src/vegetation.js`, plus the
+stats line in `src/main.js` and the draw count in `src/renderer.js`).
+
+Small squares (**cards**) now stick out of the crowns: 35 leaf-cluster cards
+per broadleaf tree (7 per clump, mostly on the upper, outer side) and 30
+needle sprays per conifer (one at each branch tip).
+
+- Each card **faces the viewer** (a billboard), so it's never seen edge-on.
+  In the shadow pass it faces the sun instead, so its shadow has the same shape.
+- The leaves are **cut out in the fragment shader**, with no texture. The
+  card is split into a small grid, and each cell holds one pointed leaf at a
+  random spot and angle. There are fewer leaves towards the card's edge, so
+  it reads as a ragged cluster. Needles are thin and point outwards. The
+  rest of the card is thrown away (`discard`), in the shadow map too.
+- Each leaf gets its own random brightness.
+- Cards exist only **within 300 m** (they shrink away from 180 m). They are a
+  second instanced draw over just the middle cells of the tree grid: every
+  instance runs all of its mesh's vertices even where no tree grows, so the
+  cards in the main draw would have cost more than the trees.
+
+| Where | What changed |
+|---|---|
+| `src/vegetation.js` | card quads in the mesh, billboarding in the tree vertex shader, `cardLeaf()`, `drawCards()`, card shadow bias |
+| `src/renderer.js` | trees now count 2 draws (trees + cards) |
+| `src/main.js` | stats: leaf-card instances |
+
+Things to try: stand in a forest and look up at the crowns against the sky;
+fly along a forest edge at treetop height; look at the needle sprays on
+conifers up close.
+
 ## Tree overhaul (done)
 
 Every change is tagged **`[TREE OVERHAUL]`** (in `src/vegetation.js` and
@@ -1100,7 +1132,8 @@ Recommended order:
 17. ✅ **Vegetation**. Forests in patches below a tree line, as instanced trees
     placed and grounded on the GPU near the camera and a canopy colour far
     away; instanced grass tufts that bend in the wind. Trees cast shadows
-    through a sun-view depth map; clumped crowns, tiered conifers, noise leaves.
+    through a sun-view depth map; clumped crowns, tiered conifers, noise leaves,
+    leaf cards near the camera.
 18. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.

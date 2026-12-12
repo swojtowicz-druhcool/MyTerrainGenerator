@@ -794,7 +794,7 @@ function frame(now) {
     (params.atmosphere ? `sky texture 128×64, rebuilt ${skyRebuilds}×\n` : '') + // [ATMOSPHERE]
     (params.ao ? `ao map     ${r.aoSize}², rebuilt ${aoRebuilds}×\n` : '') + // [MATERIALS+LIGHT]
     (r.treeShadows ? `tree shadow 2048² map, drawn every frame\n` : '') + // [TREE SHADOWS]
-    (r.vegetation ? `vegetation ${r.vegetation.treeInstances.toLocaleString()} tree + ${r.vegetation.grassInstances.toLocaleString()} grass instances (${(r.vegetation.treeInstances ? 1 : 0) + (r.vegetation.grassInstances ? 1 : 0)} draws)\n` : '') + // [VEGETATION]
+    (r.vegetation ? `vegetation ${r.vegetation.treeInstances.toLocaleString()} tree + ${(r.vegetation.cardInstances || 0).toLocaleString()} leaf-card + ${r.vegetation.grassInstances.toLocaleString()} grass instances (${(r.vegetation.treeInstances ? 2 : 0) + (r.vegetation.grassInstances ? 1 : 0)} draws)\n` : '') + // [VEGETATION] [LEAF CARDS] leaf-card
     (r.cloudImage ? `clouds     ${r.cloudImage[0]}×${r.cloudImage[1]} image\n` : '') + // [CLOUDS]
     (params.clock ? `light      ${r.lightIsMoon ? 'moon' : 'sun'}\n` : '') + // [DAY/NIGHT]
     (r.particles ? `${params.snowing ? 'snowflakes' : 'raindrops '} ${r.particles.toLocaleString()} (1 draw call)\n` : '') + // [WEATHER]

@@ -1,4 +1,25 @@
 // =============================================================================
+// [LEAF CARDS] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: crowns were closed blobs; leaves were only a noise pattern on them
+//   and a ragged cut at their edges.
+// NOW: LEAF CARDS, small squares sticking out of the crowns:
+//   - broadleaf: 7 per clump (35 per tree), mostly on the upper, outer side;
+//     conifer: one needle spray at each branch tip (6 per tier, 30 per tree).
+//   - Each card turns to FACE THE VIEWER (a "billboard"), so it's never seen
+//     edge-on; in the shadow pass it faces the sun instead (uViewer).
+//   - cardLeaf() cuts the leaves out of the card in the fragment shader: one
+//     leaf (a pointed ellipse) per cell of a small grid, at a random spot
+//     and angle, fewer towards the card's edge; needles are thin and point
+//     outwards. Everything else is thrown away (discard), in the shadow
+//     pass too, so the shadows show the leaves.
+//   - Only within 300 m (they shrink away from 180 m): a SECOND, small draw
+//     (drawCards) over the middle cells of the tree grid. Every instance runs
+//     every vertex of its mesh even where no tree grows, so over all 40,000
+//     cells the 260 card vertices would cost more than the trees.
+// =============================================================================
+//
+// =============================================================================
 // [TREE OVERHAUL] What changed in this file
 // -----------------------------------------------------------------------------
 // BEFORE: one 8 x 8 "lathe" mesh for both species, lit with faceted normals:
@@ -328,6 +349,8 @@ uniform float uWind;         // m/s
 uniform mat4 uCullViewProj;  // [TREE SHADOWS] the CAMERA's, also in the shadow pass
 uniform vec2 uShadowReach;   // [TREE SHADOWS] shadow pass: where a tree's shadow ends (x, z offset); else 0
 uniform highp usampler2D uTrees; // [TREE OVERHAUL] the placement texture
+uniform int uSubGrid;        // [LEAF CARDS] 0: every cell; else only the middle uSubGrid x uSubGrid cells
+uniform vec4 uViewer;        // [LEAF CARDS] the eye (xyz, w = 1) or the sun's direction (w = 0): cards face it
 
 ${CELL_RANDOM_GLSL}
 
@@ -337,7 +360,8 @@ out vec3 vColor;
 out float vShade;            // 0 = bottom/inside of a crown .. 1 = top
 out vec3 vShapeNormal;       // [TREE OVERHAUL] the part's own normal (ragged edges)
 out vec3 vLocal;             // [TREE OVERHAUL] metres, in the tree (leaf pattern)
-out float vLeaf;             // [TREE OVERHAUL] 1 foliage, 0 trunk
+out float vLeaf;             // [TREE OVERHAUL] 1 foliage, 0 trunk; [LEAF CARDS] 2 leaf card, 3 needle card
+out vec3 vCard;              // [LEAF CARDS] (x, y on the card -1..1, its random seed)
 
 void collapse() { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); } // outside the clip volume: no triangle
 
@@ -354,9 +378,16 @@ bool onScreen(vec3 p) {
 //   kind 2: conifer trunk     as kind 0
 //   kind 3: conifer tier      aShape = (cos, what, sin), index = which tier;
 //           what: 0 branch tip, 0.5 notch between tips, 1 apex, -1 centre underneath
+//   [LEAF CARDS]
+//   kind 4: broadleaf leaf card   aShape = (corner x, corner y, 0), index = which card
+//   kind 5: conifer needle card   as kind 4
 // Every tree uses the parts of its own species and collapses the others.
 // All sizes below are fractions of the tree's height.
 #define TIERS 5.0
+#define CARDS_PER_CLUMP 7   // [LEAF CARDS] must match buildTreeMesh
+#define CARDS_PER_TIER 6
+#define CARD_NEAR 180.0     // [LEAF CARDS] cards shrink away between these distances (metres)
+#define CARD_FAR 300.0
 
 float rand1(float seed) { return fract(sin(seed * 12.9898 + 4.1) * 43758.5453); }
 
@@ -371,14 +402,20 @@ vec4 clump(int i, float seed) {
 
 void main() {
   // [TREE OVERHAUL] Where this tree stands, worked out by the placement pass.
-  ivec2 idx = ivec2(gl_InstanceID % uGrid, gl_InstanceID / uGrid);
+  // [LEAF CARDS] The cards' draw covers only the cells near the camera.
+  int g = uSubGrid > 0 ? uSubGrid : uGrid;
+  ivec2 idx = ivec2(gl_InstanceID % g, gl_InstanceID / g) + (uGrid - g) / 2;
   vec4 tree = uintBitsToFloat(texelFetch(uTrees, idx, 0));
   int kind = int(aPart.x + 0.5), index = int(aPart.y + 0.5);
   bool broadleaf = tree.w > 0.0;
   // No tree here, or this vertex belongs to the other species' parts.
-  if (tree.w == 0.0 || broadleaf != (kind < 2)) { collapse(); return; }
+  bool partBroadleaf = kind < 2 || kind == 4; // [LEAF CARDS]
+  if (tree.w == 0.0 || broadleaf != partBroadleaf) { collapse(); return; }
   vec2 xz = tree.xz;
   float ground = tree.y, size = abs(tree.w);
+  // [LEAF CARDS] Only near the camera: farther away a card is a few pixels.
+  float cardScale = 1.0 - smoothstep(CARD_NEAR, CARD_FAR, distance(vec3(xz.x, ground, xz.y), uCameraPos));
+  if (kind >= 4 && cardScale <= 0.0) { collapse(); return; }
   // Is the tree on screen at all? (A sphere of ~25 m.)
   // [TREE SHADOWS] Always the camera's screen, also when drawing the view
   // from the sun: there, a tree counts if it OR the end of its shadow is
@@ -395,6 +432,8 @@ void main() {
   vec3 shapeN;     // the part's own normal (for the ragged edges)
   float shade;     // 0 = deep inside the crown .. 1 = outside, on top
   float leaf = 1.0;
+  vec2 corner = vec2(0.0);  // [LEAF CARDS] a card corner's offset, across the view (in tree heights)
+  float cardSeed = 0.0;
   vec3 crownCentre = broadleaf ? vec3(0.0, 0.62, 0.0) : vec3(0.0, 0.55, 0.0);
   if (kind == 0 || kind == 2) {
     // Trunk: a tapering 6-sided prism, up into the crown.
@@ -415,6 +454,37 @@ void main() {
     // Inside and underneath the crown: less light gets there.
     float out_ = smoothstep(0.1, 0.42, length((local - crownCentre) * vec3(1.0, 1.3, 1.0)));
     shade = mix(0.35, 1.0, 0.55 * out_ + 0.45 * clamp((local.y - 0.3) / 0.6, 0.0, 1.0));
+  } else if (kind == 4) {
+    // [LEAF CARDS] Broadleaf: a leaf-cluster card sticking out of a clump,
+    // mostly on its upper, outer side.
+    vec4 c = clump(index % 5, seed);
+    float h1 = rand1(seed + float(index) * 7.13), h2 = rand1(seed + float(index) * 3.31 + 1.7);
+    float ang = h1 * 6.2831853;
+    float y = mix(-0.35, 0.95, h2);
+    vec3 dir = normalize(vec3(cos(ang) * sqrt(1.0 - y * y), y, sin(ang) * sqrt(1.0 - y * y)));
+    local = c.xyz + dir * vec3(1.0, 0.8, 1.0) * c.w * 0.85;
+    corner = aShape.xy * c.w * 0.6;
+    shapeN = dir;
+    n = normalize(mix(dir, normalize(local - crownCentre), 0.6));
+    float out_ = smoothstep(0.1, 0.42, length((local - crownCentre) * vec3(1.0, 1.3, 1.0)));
+    shade = mix(0.35, 1.0, 0.55 * out_ + 0.45 * clamp((local.y - 0.3) / 0.6, 0.0, 1.0));
+    leaf = 2.0;
+    cardSeed = h1 * 31.0 + h2 * 7.0;
+  } else if (kind == 5) {
+    // [LEAF CARDS] Conifer: a spray of needles at each branch tip.
+    int tier = index / CARDS_PER_TIER, tip = index % CARDS_PER_TIER;
+    float k = float(tier) / TIERS;
+    float yb = 0.16 + 0.72 * k;
+    float rb = (0.25 - 0.19 * k) * (0.9 + 0.2 * rand1(seed + float(tier)));
+    float ang = float(tip) * 1.0471976;   // the tips of the tier's star
+    vec2 dir = vec2(cos(ang), sin(ang));
+    local = vec3(dir.x * rb * 0.75, yb + 0.0, dir.y * rb * 0.75);
+    corner = aShape.xy * rb * 0.42;
+    shapeN = normalize(vec3(dir.x, 0.6, dir.y));
+    n = normalize(mix(shapeN, normalize(local - crownCentre + vec3(0.0, 0.2, 0.0)), 0.35));
+    shade = mix(0.55, 1.0, local.y);
+    leaf = 3.0;
+    cardSeed = rand1(seed + float(index) * 5.7) * 31.0;
   } else {
     // Conifer: 5 star-shaped tiers of drooping branches, smaller upwards.
     float k = float(index) / TIERS;
@@ -440,17 +510,28 @@ void main() {
   n.xz = turn * n.xz;
   shapeN.xz = turn * shapeN.xz;
   vec3 p = vec3(xz.x, ground, xz.y) + local * size;
+  if (kind >= 4) {
+    // [LEAF CARDS] The card faces the viewer (the eye, or the sun in the
+    // shadow pass), so it's never seen edge-on, turned randomly in its plane.
+    vec3 toViewer = uViewer.w > 0.5 ? normalize(uViewer.xyz - p) : uViewer.xyz;
+    vec3 right = normalize(cross(abs(toViewer.y) > 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0), toViewer));
+    vec3 up = cross(toViewer, right);
+    float spin = cardSeed * 2.1;
+    vec2 c2 = mat2(cos(spin), sin(spin), -sin(spin), cos(spin)) * corner;
+    p += (right * c2.x + up * c2.y) * size * cardScale;
+  }
   p.xz += vec2(0.8, 0.6) * local.y * local.y * size * 0.004 * uWind * (1.0 + 0.5 * sin(uTime * 1.7 + r2.w * 30.0));
 
   vNormal = n;
   vShapeNormal = shapeN;
   vLocal = local * size + seed * 7.0;  // metres; the offset gives every tree its own leaf pattern
   vLeaf = leaf;
+  vCard = vec3(aShape.xy, cardSeed);
   vec3 needles = vec3(0.08, 0.15, 0.075), leaves = vec3(0.1, 0.18, 0.055);
   // Per tree: lighter/darker, a few yellower (broadleaf) or bluer (conifer).
   vec3 colour = broadleaf ? mix(leaves, vec3(0.16, 0.17, 0.05), r2.y * r2.y) * (0.8 + 0.4 * r2.w)
                           : mix(needles, vec3(0.06, 0.11, 0.09), r2.y) * (0.85 + 0.3 * r2.w);
-  vColor = leaf > 0.5 ? colour : vec3(0.17, 0.12, 0.08);
+  vColor = leaf > 0.5 ? colour * (leaf > 2.5 ? 1.3 : leaf > 1.5 ? 1.1 : 1.0) : vec3(0.17, 0.12, 0.08);
   vShade = shade;
   vWorldPos = p;
   gl_Position = uViewProj * vec4(p, 1.0);
@@ -482,6 +563,7 @@ out float vShade;
 out vec3 vShapeNormal; // [TREE OVERHAUL] unused by grass (vLeaf = 0)
 out vec3 vLocal;
 out float vLeaf;
+out vec3 vCard;        // [LEAF CARDS] unused by grass
 
 void collapse() { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); }
 
@@ -524,7 +606,7 @@ void main() {
   vec3 green = mix(vec3(0.11, 0.2, 0.06), vec3(0.22, 0.21, 0.1), dry);
   vColor = corner == 2 ? green * 1.5 : green;
   vShade = corner == 2 ? 1.0 : 0.6;
-  vShapeNormal = vNormal; vLocal = vec3(0.0); vLeaf = 0.0; // [TREE OVERHAUL]
+  vShapeNormal = vNormal; vLocal = vec3(0.0); vLeaf = 0.0; vCard = vec3(0.0); // [TREE OVERHAUL] [LEAF CARDS]
   vWorldPos = p;
   gl_Position = uViewProj * vec4(p, 1.0);
 }
@@ -558,6 +640,31 @@ float valueNoise3(vec3 x) {
 float leafPattern(vec3 local) {
   return 0.65 * valueNoise3(local * 1.8) + 0.35 * valueNoise3(local * 5.0 + 3.7);
 }
+// [LEAF CARDS] Is (uv) on a leaf of this card? Leaves are scattered on a
+// grid (one per cell, random spot and angle), fewer towards the card's
+// edge, so the card is a ragged cluster, not a square. needles: many
+// thin ones pointing outwards. bright: a random brightness per leaf.
+bool cardLeaf(vec2 uv, float seed, bool needles, out float bright) {
+  if (dot(uv, uv) > 1.0) return false;
+  float cells = needles ? 4.0 : 5.5;
+  vec2 g = uv * cells;
+  vec2 base = floor(g);
+  for (int j = -1; j <= 1; j++)
+    for (int i = -1; i <= 1; i++) {
+      vec2 c = base + vec2(i, j);
+      float h1 = hash3(vec3(c, seed)), h2 = hash3(vec3(c + 17.0, seed + 3.0));
+      vec2 centre = c + 0.5 + 0.5 * (vec2(h1, h2) - 0.5);
+      if (length(centre / cells) > 0.35 + 0.65 * h1) continue;   // thinner towards the edge
+      float a = needles ? atan(centre.y, centre.x) + (h2 - 0.5) : h2 * 6.2831853;
+      vec2 q = mat2(cos(a), -sin(a), sin(a), cos(a)) * (g - centre);
+      float len = needles ? 0.85 : 0.6, wid = needles ? 0.16 : 0.3;
+      // A leaf: an ellipse, pointed at both ends.
+      float w = wid * (1.0 - 0.7 * abs(q.x) / len);
+      if (abs(q.x) < len && abs(q.y) < w) { bright = 0.6 + 0.8 * h1; return true; }
+    }
+  return false;
+}
+
 // Throw this fragment away? toViewer: unit vector to the eye (or the sun).
 bool leafCut(vec3 shapeNormal, vec3 toViewer, vec3 local, float dist) {
   float near = 1.0 - smoothstep(120.0, 500.0, dist);
@@ -597,6 +704,7 @@ in float vShade;
 in vec3 vShapeNormal; // [TREE OVERHAUL]
 in vec3 vLocal;
 in float vLeaf;
+in vec3 vCard;   // [LEAF CARDS]
 out vec4 outColor;
 
 vec3 filmic(vec3 c) {
@@ -608,7 +716,10 @@ void main() {
   vec3 toEye = normalize(uCameraPos - vWorldPos);
   float pattern = 0.5;
   float inside = 1.0;
-  if (vLeaf > 0.5) {  // [TREE OVERHAUL]
+  if (vLeaf > 1.5) {  // [LEAF CARDS] a card: only its leaves
+    if (!cardLeaf(vCard.xy, vCard.z, vLeaf > 2.5, pattern)) discard;
+    pattern *= 0.5;
+  } else if (vLeaf > 0.5) {  // [TREE OVERHAUL]
     if (leafCut(vShapeNormal, toEye, vLocal, length(uCameraPos - vWorldPos))) discard;
     pattern = leafPattern(vLocal);
     // Seen through a gap: the inside of the crown, dark.
@@ -622,7 +733,8 @@ void main() {
   float sunVisible = 1.0;
   if (uShadows) sunVisible = texture(uShadowMap, (texel * uShadowScale + 0.5) / vec2(textureSize(uShadowMap, 0))).r;
   sunVisible *= cloudShadow(vWorldPos, uSunDir);
-  sunVisible *= treeShadow(vWorldPos, 2.5); // [TREE SHADOWS] other trees (and itself: the far side)
+  // [LEAF CARDS] cards face the eye here but the sun in the shadow map, so they need more bias.
+  sunVisible *= treeShadow(vWorldPos, vLeaf > 1.5 ? 5.0 : 2.5); // [TREE SHADOWS] other trees (and itself: the far side)
   // [TREE OVERHAUL] Leaf clusters: bumps facing the light are brighter,
   // the gaps between them darker.
   float shade = vShade * inside * (vLeaf > 0.5 ? 0.6 + 0.8 * pattern : 1.0);
@@ -662,9 +774,12 @@ in vec3 vWorldPos;
 in vec3 vShapeNormal;
 in vec3 vLocal;
 in float vLeaf;
+in vec3 vCard;   // [LEAF CARDS]
 out vec4 outColor;
 void main() {
-  if (vLeaf > 0.5 && leafCut(vShapeNormal, uSunDir, vLocal, length(uCameraPos - vWorldPos))) discard;
+  float bright;
+  if (vLeaf > 1.5 && !cardLeaf(vCard.xy, vCard.z, vLeaf > 2.5, bright)) discard;
+  if (vLeaf > 0.5 && vLeaf < 1.5 && leafCut(vShapeNormal, uSunDir, vLocal, length(uCameraPos - vWorldPos))) discard;
   outColor = vec4(1.0); // (no colour attachment: thrown away)
 }
 `;
@@ -729,7 +844,18 @@ function buildTreeMesh() {
       indices.push(apex, i1, i0, under, i0, i1);
     }
   }
-  return { part: new Float32Array(part), shape: new Float32Array(shape), indices: new Uint16Array(indices) };
+  // [LEAF CARDS] Quads: 5 clumps x 7 leaf cards, 5 tiers x 6 needle cards.
+  const card = (kind, index) => {
+    const i = vertex(kind, index, -1, -1, 0);
+    vertex(kind, index, 1, -1, 0); vertex(kind, index, 1, 1, 0); vertex(kind, index, -1, 1, 0);
+    indices.push(i, i + 1, i + 2, i, i + 2, i + 3);
+  };
+  // They go in their own index range: drawn by a second, smaller draw.
+  const treeIndices = indices.length;
+  for (let c = 0; c < 5 * 7; c++) card(4, c);   // CARDS_PER_CLUMP
+  for (let c = 0; c < 5 * 6; c++) card(5, c);   // CARDS_PER_TIER
+  return { part: new Float32Array(part), shape: new Float32Array(shape), indices: new Uint16Array(indices),
+    treeIndices, cardIndices: indices.length - treeIndices };
 }
 
 function compile(gl, type, source) {
@@ -749,7 +875,8 @@ const UNIFORMS = ['uViewProj', 'uCameraPos', 'uGrid', 'uSpacing', 'uTime', 'uWin
   'uFogColor', 'uFogDensity', 'uDaylight', 'uFilmic', 'uSnowCover',
   'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky', 'uOvercast', 'uFlash',
   'uTreeShadows', 'uTreeShadowMap', 'uTreeShadowMatrix', 'uTreeShadowDepth', 'uCullViewProj', 'uShadowReach', // [TREE SHADOWS]
-  'uTrees']; // [TREE OVERHAUL]
+  'uTrees', // [TREE OVERHAUL]
+  'uViewer', 'uSubGrid']; // [LEAF CARDS]
 
 export const TREE_SPACING = 12;   // metres per cell
 export const GRASS_SPACING = 0.5;
@@ -799,7 +926,9 @@ export class Vegetation {
     this.shadowMatrix = null; // null = no tree shadows this frame
 
     const mesh = buildTreeMesh();
-    this.treeIndexCount = mesh.indices.length;
+    this.treeIndexCount = mesh.treeIndices;  // [LEAF CARDS] trunks + crowns
+    this.cardIndexCount = mesh.cardIndices;  // [LEAF CARDS] the cards, after them in the index buffer
+    this.cardOffset = mesh.treeIndices * 2;  // (bytes: 16-bit indices)
     this.treeVao = gl.createVertexArray();
     gl.bindVertexArray(this.treeVao);
     // [TREE OVERHAUL] two attributes: aPart, aShape
@@ -819,6 +948,19 @@ export class Vegetation {
 
   // s: everything the shaders need (see renderer.js). The textures are
   // already bound by the terrain pass, on the units given in s.units.
+  // [LEAF CARDS] The leaf cards: a second draw, only over the cells within
+  // CARD_FAR (300 m) of the camera. (Every instance runs every vertex of
+  // its mesh, even where no tree grows: over all 40,000 cells the cards
+  // would cost more than the trees.) The tree VAO and program must be bound.
+  drawCards(program, grid) {
+    const gl = this.gl;
+    const sub = Math.min(grid, 2 * Math.ceil(300 / TREE_SPACING) + 2);
+    gl.uniform1i(program.u.uSubGrid, sub);
+    gl.drawElementsInstanced(gl.TRIANGLES, this.cardIndexCount, gl.UNSIGNED_SHORT, this.cardOffset, sub * sub);
+    gl.uniform1i(program.u.uSubGrid, 0);
+    return sub * sub;
+  }
+
   // [TREE OVERHAUL] Work out where every tree stands, once per frame (call
   // before drawShadows() and draw(); the heightmap, normal map and water
   // map must be bound on s.units).
@@ -902,10 +1044,12 @@ export class Vegetation {
     const flat = Math.max(Math.hypot(L[0], L[2]), 1e-3);
     const reach = Math.min(25 * flat / L[1], 400) / flat; // shadow length / |L.xz|
     gl.uniform2f(this.treeDepth.u.uShadowReach, -L[0] * reach, -L[2] * reach);
+    gl.uniform4f(this.treeDepth.u.uViewer, L[0], L[1], L[2], 0); // [LEAF CARDS] cards face the sun here
     gl.uniform1i(this.treeDepth.u.uGrid, grid);
     gl.uniform1f(this.treeDepth.u.uSpacing, TREE_SPACING);
     gl.bindVertexArray(this.treeVao);
     gl.drawElementsInstanced(gl.TRIANGLES, this.treeIndexCount, gl.UNSIGNED_SHORT, 0, grid * grid);
+    this.drawCards(this.treeDepth, grid); // [LEAF CARDS]
     gl.bindVertexArray(null);
     gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.enable(gl.CULL_FACE);
@@ -935,6 +1079,8 @@ export class Vegetation {
       gl.uniformMatrix4fv(u.uViewProj, false, s.viewProj);
       gl.uniformMatrix4fv(u.uCullViewProj, false, s.cullViewProj || s.viewProj); // [TREE SHADOWS]
       gl.uniform2f(u.uShadowReach, 0, 0);
+      gl.uniform1i(u.uSubGrid, 0);
+      gl.uniform4f(u.uViewer, s.cameraPos[0], s.cameraPos[1], s.cameraPos[2], 1); // [LEAF CARDS] cards face the eye
       gl.uniform3fv(u.uCameraPos, s.cameraPos);
       gl.uniform1f(u.uTime, s.time % 10000);
       gl.uniform1f(u.uWind, s.wind);
@@ -1000,6 +1146,7 @@ export class Vegetation {
       // ======================================================
       gl.drawElementsInstanced(gl.TRIANGLES, this.treeIndexCount, gl.UNSIGNED_SHORT, 0, grid * grid);
       this.stats.treeInstances = grid * grid;
+      this.stats.cardInstances = this.drawCards(this.tree, grid); // [LEAF CARDS]
     }
     if (s.grass) {
       gl.useProgram(this.grass.p);
