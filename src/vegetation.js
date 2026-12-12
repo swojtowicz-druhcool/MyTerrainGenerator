@@ -205,10 +205,38 @@ float detailHeight(vec2 t, float d) {
   }
   return h * uDetailAmplitude;
 }
+// [SHORE FIX 2] Copies of waterSurfaceAt, shoreGap and keepShore from
+// renderer.js: with water on, the terrain's detail noise can't push the
+// ground across the water level, so the trees' ground must do the same.
+float waterSurfaceAt(vec2 t) {
+  vec2 w = t * uWaterScale;
+  ivec2 hi = textureSize(uWaterMap, 0) - 1;
+  ivec2 i = ivec2(floor(w));
+  vec2 f = w - floor(w);
+  float a = max(texelFetch(uWaterMap, min(i, hi), 0).r, uSeaLevel);
+  float b = max(texelFetch(uWaterMap, min(i + ivec2(1, 0), hi), 0).r, uSeaLevel);
+  float c = max(texelFetch(uWaterMap, min(i + ivec2(0, 1), hi), 0).r, uSeaLevel);
+  float e = max(texelFetch(uWaterMap, min(i + ivec2(1, 1), hi), 0).r, uSeaLevel);
+  return mix(mix(a, b, f.x), mix(c, e, f.x), f.y) * uHeightScale;
+}
+float shoreGap(float d) { return 0.3 + d * 0.003; }
+float keepShore(float base, float detail, float level, float gap) {
+  float above = base - level;
+  // Near the water (heightmap within a quarter of the noise's height of
+  // it) the noise fades out, so the bank meets the water smoothly; without
+  // this, the clamp below cut a noise bump next to the shore into a cliff.
+  float ground = base + detail * smoothstep(0.0, 0.25 * uDetailAmplitude + 0.01, abs(above));
+  float margin = min(gap, abs(above));
+  return above > 0.0 ? max(ground, level + margin) : min(ground, level - margin);
+}
 // t: heightmap texel coordinates; xz: world position.
 float groundHeight(vec2 t, vec2 xz) {
   float d = distance(vec3(xz.x, 0.0, xz.y), uLodCameraPos);
-  return heightBetween(t) + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
+  float base = heightBetween(t);
+  float detail = uDetailOctaves > 0 ? detailHeight(t, d) : 0.0;
+  // [SHORE FIX 2] seaLevel is -1 with water off (no water map then either).
+  if (uSeaLevel >= 0.0 && uWaterScale > 0.0) return keepShore(base, detail, waterSurfaceAt(t), shoreGap(d));
+  return base + detail;
 }
 vec3 groundNormal(vec2 t) {  // the normal map's (smooth) normal
   vec2 slope = texture(uNormalMap, (t + 0.5) / vec2(textureSize(uNormalMap, 0))).rg;

@@ -337,6 +337,7 @@ uniform vec2 uDetailFade[${MAX_DETAIL_OCTAVES}];   // per octave: (start, end) L
 uniform highp sampler2D uWaterMap; // water surface (R), 0..1 units (water.js); [WATER FIX 2] now RG32F
 uniform float uWaterScale;         // water-map texels per heightmap texel
 uniform float uSeaLevel;           // 0..1 units
+uniform bool uKeepShore;           // [SHORE FIX 2] water on: detail noise can't cross the water level
 
 ${DETAIL_GLSL}
 
@@ -376,6 +377,50 @@ float detailHeight(vec2 t, float d) {
   return h * uDetailAmplitude;
 }
 
+// [SHORE FIX 2] The water level the water pass draws at texel position t
+// (metres): the water map, blended between its 4 nearest cells, each never
+// below the sea.
+float waterSurfaceAt(vec2 t) {
+  vec2 w = t * uWaterScale;
+  ivec2 hi = textureSize(uWaterMap, 0) - 1;
+  ivec2 i = ivec2(floor(w));
+  vec2 f = w - floor(w);
+  // [SHORE FIX] The sea level is applied to each corner BEFORE blending
+  // (was: max(blend, sea) after). A river cell next to the sea floor (which
+  // water.js put far below the ground) blended into a steep sheet that cut
+  // up out of the sea; now the river slopes gently down to the sea level.
+  float a = max(texelFetch(uWaterMap, min(i, hi), 0).r, uSeaLevel);
+  float b = max(texelFetch(uWaterMap, min(i + ivec2(1, 0), hi), 0).r, uSeaLevel);
+  float c = max(texelFetch(uWaterMap, min(i + ivec2(0, 1), hi), 0).r, uSeaLevel);
+  float e = max(texelFetch(uWaterMap, min(i + ivec2(1, 1), hi), 0).r, uSeaLevel);
+  return mix(mix(a, b, f.x), mix(c, e, f.x), f.y) * uHeightScale;
+}
+
+// How far the water surface stays under the terrain where there's no water
+// (see positionAt). It grows with distance: the depth buffer gets less
+// precise far away.
+float shoreGap(float d) { return 0.3 + d * 0.003; }
+
+// [SHORE FIX 2] The detail noise moves the ground by up to tens of metres
+// (Strength 0.5 at 32 km: 16 m for the first octave). On a flat shore the
+// heightmap is within a metre or two of the lake for hundreds of metres, so
+// the noise dug holes below the water level all over the meadow (puddles
+// of water speckled through the grass) and raised bumps out of the
+// shallows. Now the noise may not carry the ground ACROSS the water level:
+// where the heightmap is above the water, the ground stays above it (by up
+// to the gap, never more than the heightmap itself is); below, it stays
+// below. The shoreline is where the heightmap meets the water.
+// base: heightmap (metres), detail: the detail noise (metres), level: waterSurfaceAt.
+float keepShore(float base, float detail, float level, float gap) {
+  float above = base - level;
+  // Near the water (heightmap within a quarter of the noise's height of
+  // it) the noise fades out, so the bank meets the water smoothly; without
+  // this, the clamp below cut a noise bump next to the shore into a cliff.
+  float ground = base + detail * smoothstep(0.0, 0.25 * uDetailAmplitude + 0.01, abs(above));
+  float margin = min(gap, abs(above));
+  return above > 0.0 ? max(ground, level + margin) : min(ground, level - margin);
+}
+
 // Position of texel position t: grid coordinates -> metres, height from the
 // texture. [DETAIL NOISE] BEFORE: ivec2 g, height = heightAt(g).
 // NOW: any position, height = heightmap between texels + detail noise.
@@ -399,22 +444,10 @@ vec3 positionAt(vec2 t) {
   // shorelines where the flat water meets the terrain.
   // The gap grows with distance: the depth buffer gets less precise far away.
   float base = heightBetween(t);  // [SHORE FIX] the heightmap alone, without detail noise
-  float ground = base + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
-  float gap = 0.3 + d * 0.003;
-  vec2 w = t * uWaterScale;
-  int size = textureSize(uWaterMap, 0).x;
-  ivec2 i = ivec2(floor(w));
-  vec2 f = w - floor(w);
-  ivec2 hi = ivec2(size - 1);
-  vec2 ra = texelFetch(uWaterMap, min(i, hi), 0).rg,               rb = texelFetch(uWaterMap, min(i + ivec2(1, 0), hi), 0).rg;
-  vec2 rc = texelFetch(uWaterMap, min(i + ivec2(0, 1), hi), 0).rg, re = texelFetch(uWaterMap, min(i + ivec2(1, 1), hi), 0).rg;
-  float a = ra.r, b = rb.r, c = rc.r, e = re.r;
-  // [SHORE FIX] The sea level is applied to each corner BEFORE blending
-  // (was: max(blend, sea) after). A river cell next to the sea floor (which
-  // water.js put far below the ground) blended into a steep sheet that cut
-  // up out of the sea; now the river slopes gently down to the sea level.
-  a = max(a, uSeaLevel); b = max(b, uSeaLevel); c = max(c, uSeaLevel); e = max(e, uSeaLevel);
-  float level = mix(mix(a, b, f.x), mix(c, e, f.x), f.y) * uHeightScale;
+  float gap = shoreGap(d);
+  float level = waterSurfaceAt(t); // [SHORE FIX 2] moved into waterSurfaceAt()
+  // [SHORE FIX 2] The same ground as the terrain pass: kept on its side of the water.
+  float ground = keepShore(base, uDetailOctaves > 0 ? detailHeight(t, d) : 0.0, level, gap);
   // [SHORE FIX] BEFORE: p.y = max(level, ground - gap) everywhere.
   // On dry land the water map holds a HIDDEN level (water.js spreads a
   // lake's level under the land around it, at least 2.5 m below the
@@ -427,7 +460,11 @@ vec3 positionAt(vec2 t) {
   // always are (they're above their floor).
   p.y = level > base - 0.5 ? max(level, ground - gap) : ground - gap;
 #else
-  p.y = heightBetween(t) + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
+  float detail = uDetailOctaves > 0 ? detailHeight(t, d) : 0.0;
+  p.y = heightBetween(t) + detail;
+  // [SHORE FIX 2] With water on, the detail noise can't push the ground
+  // across the water level (see keepShore). The water pass does the same.
+  if (uKeepShore) p.y = keepShore(heightBetween(t), detail, waterSurfaceAt(t), shoreGap(d));
 #endif
   return p;
 }
@@ -1259,6 +1296,7 @@ export class TerrainRenderer {
                         // [MATERIALS+LIGHT]
                         'uMaterialRules', 'uUseAO', 'uAO', 'uAOScale', 'uShowAO', 'uFilmic',
                         'uSeaLevel', 'uWaterMap', 'uWaterScale',
+                        'uKeepShore', // [SHORE FIX 2]
                         ...WEATHER_UNIFORMS, // [WEATHER]
                         'uVegetation', 'uTreesDrawn', 'uForestCover', 'uTreeLine', 'uTreeDistance', // [VEGETATION]
                         'uTreeShadows', 'uTreeShadowMap', 'uTreeShadowMatrix', 'uTreeShadowDepth', // [TREE SHADOWS]
@@ -1963,6 +2001,7 @@ export class TerrainRenderer {
     gl.uniform1i(this.uniforms.uFilmic, filmic ? 1 : 0);
     gl.uniform1f(this.uniforms.uSeaLevel, seaLevel);
     gl.uniform1f(this.uniforms.uWaterScale, this.waterMap ? (this.waterSize - 1) / (this.gridSize - 1) : 0);
+    gl.uniform1i(this.uniforms.uKeepShore, water && this.waterMap ? 1 : 0); // [SHORE FIX 2]
     // [VEGETATION]
     const drawTrees = vegetation && trees && drawMode !== 'wire';
     gl.uniform1i(this.uniforms.uVegetation, vegetation ? 1 : 0);
