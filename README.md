@@ -38,6 +38,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 4j | `src/daynight.js` | Day/night: sun and moon positions from time, latitude and season; star rotation; which light is the main one |
 | 4l | `src/ao.js` | Ambient occlusion: how much sky each point sees, baked from the heightmap on the GPU |
 | 4k | `src/weather.js` | Weather: presets and transitions, wet ground and snow cover over time, lightning, rain/snow particles |
+| 4m | `src/vegetation.js` | Vegetation: where forests grow, instanced trees and grass placed and grounded on the GPU |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -82,6 +83,80 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 17 (done): vegetation
+
+Every change is tagged **`[VEGETATION]`**. The new file `src/vegetation.js`
+opens with an explanation.
+
+A 32 km world forested every 12 metres holds millions of trees, far too many
+to store or draw. Three ideas make it cheap:
+
+* **Trees only near the camera, made on the fly.** This is the rain trick
+  again. One instanced draw puts one instance in each cell of a 12 m grid
+  around the camera (up to "Tree distance"). The grid is snapped to the
+  *world*, so a given cell always holds the same tree. Each instance, in the
+  vertex shader:
+  * hashes its cell coordinates into random numbers (position in the cell,
+    size, species, rotation);
+  * finds the ground with **the same height function as the terrain**
+    (heightmap plus detail noise), so it stands on it rather than floating;
+  * asks `forestDensity()` whether a tree grows there. If not, its vertices
+    all go to one point outside the screen, which gives no triangles.
+
+  Nothing is stored on the CPU. Most instances throw themselves away; the
+  stats show how many the GPU looked at.
+* **One mesh, two species.** The tree is 8 rings of 8 vertices. A table gives
+  each ring's height and radius: a stack of cones for **conifers**, a short
+  trunk and a round crown for **broadleaf** trees. Normals come from the
+  profile's slope. A random wobble per vertex and alternating ring rotations
+  break up the turned-wood look. Lighting matches the terrain: sun times the
+  shadow map times the cloud shadow, sky light times the AO map, and aerial
+  perspective. Leaves use "wrap" lighting, because light comes through them
+  and the far side isn't black.
+* **Far away, a forest is a colour.** From 75% to 100% of the tree distance
+  the trees shrink to nothing. The **terrain shader** evaluates the same
+  `forestDensity()` and fades in a dark canopy colour over that same range,
+  with noise at crown size, so the switch is hard to spot. Under the near
+  trees the ground becomes **forest floor**, darker and browner.
+
+`forestDensity()` places forests the way real ones grow:
+
+* in **patches**, from noise at several sizes with ragged edges ("Forest
+  cover" moves the threshold);
+* below a **tree line** where they thin out and get smaller;
+* not on slopes over ~35°, not on beaches or in water;
+* with **broadleaf trees low down and conifers higher up**.
+
+**Grass**: when the camera is less than 60 m above the ground, a second
+instanced draw puts one tuft of 4 blades (triangles made from
+`gl_VertexID`, with no buffers at all) in every 0.5 m cell within ~30 m. The
+tufts bend in waves of wind. There is no grass on steep ground, at the rock
+line, on beaches, or under snow.
+
+| Where | What changed |
+|-------|--------------|
+| `src/vegetation.js` | **New.** `VEGETATION_GLSL` (forest density, species mix), the ground function shared with the terrain, the tree and grass vertex shaders, the shared plant fragment shader, the lathe tree mesh, `Vegetation.draw()` |
+| `src/renderer.js` | Trees and grass drawn after the terrain, before the water, using the terrain's bound textures; terrain shader: forest floor near, canopy colour far |
+| `src/main.js`, `index.html` | Vegetation section: Vegetation (V), Trees, Grass, Forest cover, Tree line, Tree distance; stats |
+
+Things to try:
+
+* Fly low over a valley (Q) and toggle V.
+* Drag Tree distance down to 300 m and fly: the trees turn into canopy colour
+  at the edge of the ring. At 3000 m the forests are real trees out to the
+  far hills (and the GPU works harder).
+* Forest cover 0 → 1: from scattered woods to a forest with clearings.
+  Tree line: drag it down and the forests retreat into the valleys.
+* Snow preset: snow on the crowns, grass disappears.
+* Sun elevation 5°: the trees catch the terrain's shadows.
+* Ideas to go further:
+  * do the per-instance work once per cell in a compute-like pass (transform
+    feedback) instead of in every vertex;
+  * billboard "impostors" for mid-distance trees;
+  * trees in the shadow map, so they cast shadows;
+  * rocks and bushes as more instanced species;
+  * leaves that change colour with the season (day of year).
 
 ## Step 16 (done): materials and light
 
@@ -934,12 +1009,14 @@ Recommended order:
     as presets.
 16. ✅ **Materials and light**. Materials from erosion, water, slope and aspect;
     ambient occlusion baked from the heightmap with bounce light; filmic highlights.
-17. Next: **vegetation** (instanced trees and grass, a tree line).
+17. ✅ **Vegetation**. Forests in patches below a tree line, as instanced trees
+    placed and grounded on the GPU near the camera and a canopy colour far
+    away; instanced grass tufts that bend in the wind.
 18. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't
    available in WebGL/WebGPU.
 
-Other directions worth exploring: vegetation (instanced grass and trees), infinite/streaming
+Other directions worth exploring: infinite/streaming
 terrain (a natural fit with chunks).

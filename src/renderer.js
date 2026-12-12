@@ -221,6 +221,21 @@
 //     depth texture.
 // =============================================================================
 //
+// =============================================================================
+// [VEGETATION] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: the land was bare: grass and forest were only a green texture.
+// NOW:
+//   - After the terrain (before the water), one instanced draw of TREES
+//     and one of GRASS tufts (vegetation.js): each instance finds its own
+//     place, ground height and species in the vertex shader. They use the
+//     terrain's textures, on the units the terrain pass already bound
+//     (heightmap 0, normal map 1, shadow map 3, water map 5, AO 8).
+//   - TERRAIN shader: the same forestDensity() (VEGETATION_GLSL) paints the
+//     forests as a dark canopy colour where the instanced trees end (far
+//     away), and as darker, browner forest floor under the near trees.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -240,6 +255,7 @@ import { Clouds, CLOUD_GLSL, CLOUD_UNIFORMS } from './clouds.js'; // [CLOUDS]
 import { mainLight, anglesOf, sunFromAngles } from './daynight.js'; // [DAY/NIGHT]
 import { Precipitation, WEATHER_GLSL } from './weather.js'; // [WEATHER]
 import { TerrainAO } from './ao.js'; // [MATERIALS+LIGHT]
+import { Vegetation, VEGETATION_GLSL } from './vegetation.js'; // [VEGETATION]
 import { DETAIL_GLSL, DETAIL_WAVELENGTH, MAX_DETAIL_OCTAVES, EXTRA_NORMAL_OCTAVES, detailBound } from './detail.js'; // [DETAIL NOISE]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
@@ -480,6 +496,10 @@ ${ATMOSPHERE_GLSL}
 ${CLOUD_GLSL}
 
 ${DETAIL_GLSL}
+// [VEGETATION] forestDensity(), broadleafShare(): see vegetation.js.
+${VEGETATION_GLSL}
+uniform bool uVegetation;   // [VEGETATION] forests on the ground at all
+uniform bool uTreesDrawn;   // [VEGETATION] instanced trees near the camera (canopy colour only beyond)
 
 out vec4 outColor;
 
@@ -768,6 +788,28 @@ void main() {
     float flatness = smoothstep(0.965, 0.99, nMacro.y);
     puddle = flatness * smoothstep(0.55 - 0.65 * wet, 0.6 - 0.65 * wet, noise) * smoothstep(0.2, 0.5, wet);
     albedo *= mix(1.0, 0.65, wet) * (1.0 - 0.5 * puddle);
+  }
+
+  // ===========================================================================
+  // [VEGETATION] FORESTS on the ground. The same density the trees use
+  // (vegetation.js). Near the camera the trees are real (instanced) and
+  // the ground under them is FOREST FLOOR (needles, leaf litter, shade:
+  // darker and browner). Where the trees end (from 75% to 100% of the tree
+  // distance) the forest becomes a CANOPY COLOUR: from far away, a forest
+  // is a dark green texture with a bit of variation. No trees on beaches
+  // (sand weight) or above the tree line; snow cover lightens the canopy.
+  // ===========================================================================
+  if (uVegetation && !uShowWeights) {
+    float forest = forestDensity(vWorldPos.xz, h, nMacro.y) * (1.0 - w.x) * (1.0 - w.w * (1.0 - uSnowCover));
+    float distXZ = length(vWorldPos.xz - uCameraPos.xz);
+    float far = uTreesDrawn ? smoothstep(0.75 * uTreeDistance, uTreeDistance, distXZ) : 1.0;
+    // Crowns and gaps: noise at ~tree size, faded out where smaller than a pixel.
+    float crowns = gradientNoise(vWorldPos.xz / 9.0).x * (1.0 - smoothstep(2.0, 5.0, footprint));
+    float variation = 0.8 + 0.3 * gradientNoise(vWorldPos.xz / 60.0).x + 0.35 * crowns;
+    vec3 canopy = mix(vec3(0.035, 0.075, 0.045), vec3(0.07, 0.14, 0.05), broadleafShare(h, vWorldPos.xz)) * variation;
+    canopy = mix(canopy, vec3(0.6, 0.63, 0.66), 0.45 * uSnowCover);
+    albedo = mix(albedo, albedo * vec3(0.5, 0.45, 0.38), forest * (1.0 - far) * 0.85); // forest floor
+    albedo = mix(albedo, canopy, smoothstep(0.0, 0.5, forest) * far);                // canopy
   }
 
   // [TEXTURE SPLATTING] Debug: show the weights as colours
@@ -1160,6 +1202,7 @@ export class TerrainRenderer {
                         'uMaterialRules', 'uUseAO', 'uAO', 'uAOScale', 'uShowAO', 'uFilmic',
                         'uSeaLevel', 'uWaterMap', 'uWaterScale',
                         ...WEATHER_UNIFORMS, // [WEATHER]
+                        'uVegetation', 'uTreesDrawn', 'uForestCover', 'uTreeLine', 'uTreeDistance', // [VEGETATION]
                         ...CLOUD_UNIFORMS]) { // [CLOUDS]
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
@@ -1191,6 +1234,7 @@ export class TerrainRenderer {
     this.atmosphere = new Atmosphere(gl); // [ATMOSPHERE] sky texture + sky shader
     this.clouds = new Clouds(gl, ATMOSPHERE_GLSL); // [CLOUDS] framebuffers + cloud shaders
     this.precipitation = new Precipitation(gl, ATMOSPHERE_GLSL); // [WEATHER] rain and snow particles
+    this.vegetation = new Vegetation(gl, { ATMOSPHERE_GLSL, CLOUD_GLSL, CLOUD_UNIFORMS, DETAIL_GLSL }); // [VEGETATION]
     this.terrainVersion = 0;
 
     this.erosionMap = null; // [EROSION] flow + sediment texture (uploadErosionMap)
@@ -1531,7 +1575,9 @@ export class TerrainRenderer {
            clouds, cloudCoverage, cloudBase, cloudThickness, cloudSize, cloudDensity, // [CLOUDS]
            cloudWind, cloudResolution,
            weather = CALM, // [WEATHER] weather.js Weather.frame()
-           materialRules = true, ao = true, filmic = true }) { // [MATERIALS+LIGHT]
+           materialRules = true, ao = true, filmic = true, // [MATERIALS+LIGHT]
+           // [VEGETATION] trees/grass: instanced near the camera; vegetation: forests at all
+           vegetation = false, trees = true, grass = true, forestCover = 0.5, treeLine = 0.42, treeDistance = 1200 }) {
     const gl = this.gl;
     // [WEATHER] Atmosphere off: the fog greys with overcast and flashes.
     // BEFORE: const fog = [0.62, 0.74, 0.86];
@@ -1821,6 +1867,13 @@ export class TerrainRenderer {
     gl.uniform1i(this.uniforms.uFilmic, filmic ? 1 : 0);
     gl.uniform1f(this.uniforms.uSeaLevel, seaLevel);
     gl.uniform1f(this.uniforms.uWaterScale, this.waterMap ? (this.waterSize - 1) / (this.gridSize - 1) : 0);
+    // [VEGETATION]
+    const drawTrees = vegetation && trees && drawMode !== 'wire';
+    gl.uniform1i(this.uniforms.uVegetation, vegetation ? 1 : 0);
+    gl.uniform1i(this.uniforms.uTreesDrawn, drawTrees ? 1 : 0);
+    gl.uniform1f(this.uniforms.uForestCover, forestCover);
+    gl.uniform1f(this.uniforms.uTreeLine, treeLine);
+    gl.uniform1f(this.uniforms.uTreeDistance, treeDistance);
 
     // [GPU HEIGHTMAP] BEFORE: each chunk bound its own VAO inside the loop.
     // NOW: every chunk uses the same grid, so bind it once for all of them.
@@ -1896,6 +1949,36 @@ export class TerrainRenderer {
         gl.drawElements(gl.LINES, item.part.lineCount, gl.UNSIGNED_SHORT, item.part.lineOffset * 2);
         drawCalls++;
       }
+    }
+
+    // =========================================================================
+    // [VEGETATION] Trees and grass: opaque, so before the (see-through)
+    // water. Two instanced draws; the textures are still bound from above.
+    // =========================================================================
+    let vegetationStats = null;
+    if (vegetation && drawMode !== 'wire' && (trees || grass)) {
+      const s = {
+        viewProj, cameraPos, time, wind: Math.max(1.5, 0.25 * weather.wind), // ground wind (m/s), as for the rain
+        forestCover, treeLine, treeDistance, trees,
+        grass: grass && lodCameraHeight < 60, // grass only matters when you're low
+        gridSize: this.gridSize, cellSize: this.cellSize, halfWorld: this.halfWorld, heightScale,
+        detailAmplitude, detailOctaves, detailFade, lodCamera,
+        waterScale: water && this.waterMap ? (this.waterSize - 1) / (this.gridSize - 1) : 0, seaLevel: water ? seaLevel : -1,
+        lightDir, shadows: shadows && !!this.shadows.texture, shadowScale: (this.shadows.size - 1) / (this.gridSize - 1),
+        useAO, aoScale: (this.ao.size - 1) / (this.gridSize - 1),
+        fog, fogDensity: 1.0 / worldSize, daylight, filmic, snowCover: weather.snowCover,
+        units: { heightmap: 0, normalMap: 1, shadowMap: 3, waterMap: 5, ao: 8 },
+        setAtmosphere: (u) => {
+          if (atmosphere) this.atmosphere.setUniforms(u, true);
+          else { gl.uniform1i(u.uAtmosphere, 0); gl.uniform1f(u.uFlash, weather.flash); }
+        },
+        setClouds: (u) => { if (this.clouds.noise) this.clouds.setUniforms(u, cloudSettings); },
+      };
+      this.vegetation.draw(s);
+      gl.enable(gl.CULL_FACE); // (vegetation draws both sides of its triangles)
+      vegetationStats = this.vegetation.stats;
+      drawCalls += (s.trees ? 1 : 0) + (s.grass ? 1 : 0);
+      gl.bindVertexArray(this.gridVao);
     }
 
     // =========================================================================
@@ -2001,6 +2084,7 @@ export class TerrainRenderer {
       lightIsMoon: light.useMoon, // [DAY/NIGHT]
       particles: this.precipitation.count, // [WEATHER]
       aoRebuilt, aoSize: this.ao.size, // [MATERIALS+LIGHT]
+      vegetation: vegetationStats, // [VEGETATION]
     };
   }
 

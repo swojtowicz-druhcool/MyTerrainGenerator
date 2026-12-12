@@ -13,6 +13,15 @@ import { celestial, anglesOf } from './daynight.js'; // [DAY/NIGHT]
 import { Weather, WEATHER_SLIDERS } from './weather.js'; // [WEATHER]
 
 // =============================================================================
+// [VEGETATION] What changed in this file
+// BEFORE: no plants.
+// NOW: a Vegetation section (all instant, DRAW_ONLY): Vegetation on/off (V),
+//   Trees, Grass, Forest cover, Tree line, Tree distance, passed to
+//   renderer.render(). The stats show how many tree/grass instances the
+//   GPU looked at (most of them throw themselves away: no forest there).
+// =============================================================================
+//
+// =============================================================================
 // [MATERIALS+LIGHT] What changed in this file
 // BEFORE: nothing to set for materials or ambient light.
 // NOW: three instant toggles in the Lighting section, passed to
@@ -180,6 +189,13 @@ function readParams() {
   params.materialRules = $('materialRules').checked;
   params.ao = $('ao').checked;
   params.filmic = $('filmic').checked;
+  // [VEGETATION]
+  params.vegetation = $('vegetation').checked;
+  params.trees = $('trees').checked;
+  params.grass = $('grass').checked;
+  params.forestCover = parseFloat($('forestCover').value);
+  params.treeLine = parseFloat($('treeLine').value);
+  params.treeDistance = parseFloat($('treeDistance').value);
   // [DETAIL NOISE]
   params.detail = $('detail').checked;
   params.detailLevels = parseInt($('detailLevels').value, 10);
@@ -427,6 +443,7 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'lodMode', 'lodDistance', 'morph', // [CDLOD]
                            'normalMap',                       // [NORMAL MAP]
                            'materialRules', 'ao', 'filmic',    // [MATERIALS+LIGHT]
+                           'vegetation', 'trees', 'grass', 'forestCover', 'treeLine', 'treeDistance', // [VEGETATION]
                            'detail', 'detailLevels', 'detailStrength', // [DETAIL NOISE]
                            'splat', 'texScale', 'triplanar', 'heightBlend', // [TEXTURE SPLATTING]
                            'shadows', 'sunElevation', 'sunAzimuth', 'shadowSoftness', // [SHADOWS]
@@ -545,7 +562,8 @@ window.addEventListener('keydown', (e) => {
                    KeyK: 'atmosphere',                                               // [ATMOSPHERE] K
                    KeyU: 'clouds',                                                   // [CLOUDS] U
                    KeyY: 'clock',                                                    // [DAY/NIGHT] Y
-                   KeyI: 'materialRules', KeyJ: 'ao' }[e.code];                      // [MATERIALS+LIGHT] I, J
+                   KeyI: 'materialRules', KeyJ: 'ao',                                // [MATERIALS+LIGHT] I, J
+                   KeyV: 'vegetation' }[e.code];                                     // [VEGETATION] V
   // [WEATHER] X: next weather preset.
   if (e.code === 'KeyX') {
     const select = $('weatherPreset');
@@ -695,6 +713,13 @@ function frame(now) {
     materialRules: params.materialRules,
     ao: params.ao,
     filmic: params.filmic,
+    // [VEGETATION]
+    vegetation: params.vegetation,
+    trees: params.trees,
+    grass: params.grass,
+    forestCover: params.forestCover,
+    treeLine: params.treeLine,
+    treeDistance: params.treeDistance,
   });
   if (r.aoRebuilt) aoRebuilds++; // [MATERIALS+LIGHT]
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
@@ -726,6 +751,7 @@ function frame(now) {
     (params.shadows ? `shadow map ${r.shadowSize}², rebuilt ${shadowRebuilds}×\n` : '') +
     (params.atmosphere ? `sky texture 128×64, rebuilt ${skyRebuilds}×\n` : '') + // [ATMOSPHERE]
     (params.ao ? `ao map     ${r.aoSize}², rebuilt ${aoRebuilds}×\n` : '') + // [MATERIALS+LIGHT]
+    (r.vegetation ? `vegetation ${r.vegetation.treeInstances.toLocaleString()} tree + ${r.vegetation.grassInstances.toLocaleString()} grass instances (${(r.vegetation.treeInstances ? 1 : 0) + (r.vegetation.grassInstances ? 1 : 0)} draws)\n` : '') + // [VEGETATION]
     (r.cloudImage ? `clouds     ${r.cloudImage[0]}×${r.cloudImage[1]} image\n` : '') + // [CLOUDS]
     (params.clock ? `light      ${r.lightIsMoon ? 'moon' : 'sun'}\n` : '') + // [DAY/NIGHT]
     (r.particles ? `${params.snowing ? 'snowflakes' : 'raindrops '} ${r.particles.toLocaleString()} (1 draw call)\n` : '') + // [WEATHER]

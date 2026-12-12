@@ -249,6 +249,15 @@
     <label>Wet ground <input id="wetness" type="range" min="0" max="1" step="0.01" value="0"><output></output></label>
     <label>Snow cover <input id="snowCover" type="range" min="0" max="1" step="0.01" value="0"><output></output></label>
 
+    <!-- [VEGETATION] forests (instanced trees near, canopy colour far) and grass -->
+    <h2>Vegetation</h2>
+    <label class="check"><input id="vegetation" type="checkbox" checked> Vegetation <kbd>V</kbd></label>
+    <label class="check"><input id="trees" type="checkbox" checked> Trees (instanced)</label>
+    <label class="check"><input id="grass" type="checkbox" checked> Grass (near, when low)</label>
+    <label>Forest cover <input id="forestCover" type="range" min="0" max="1" step="0.01" value="0.5"><output></output></label>
+    <label>Tree line <input id="treeLine" type="range" min="0.05" max="0.8" step="0.01" value="0.42"><output></output></label>
+    <label>Tree distance (m) <input id="treeDistance" type="range" min="200" max="3000" step="100" value="1200"><output></output></label>
+
     <div id="status"></div>
     <div id="stats"></div>
     <div id="help">
@@ -268,7 +277,8 @@
       Day/night: drag Time of day to 21:00 for dusk, 23:00 for moonlight and stars; Y stops the clock.<br>
       Materials &amp; light: toggle I and J from a valley; Tint: Ambient occlusion shows the sky visibility.<br>
       Landscape: Toy model vs Alpine; Terrain type fBm vs Ridged; toggle Thermal erosion and fly along a cliff foot.<br>
-      Weather: X cycles presets; Rain, wait for puddles, fly low; Snow, watch the snow line come down.
+      Weather: X cycles presets; Rain, wait for puddles, fly low; Snow, watch the snow line come down.<br>
+      Vegetation: fly low over a valley (Q), toggle V; drag Tree distance down to see trees turn into canopy colour.
     </div>
   </div>
 
