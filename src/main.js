@@ -13,6 +13,14 @@ import { celestial, anglesOf } from './daynight.js'; // [DAY/NIGHT]
 import { Weather, WEATHER_SLIDERS } from './weather.js'; // [WEATHER]
 
 // =============================================================================
+// [CAMERA STATS] What changed in this file
+// BEFORE: the stats didn't say where the camera was.
+// NOW: a "camera" line, [x, y, z, yaw, pitch], and the height above the
+//   ground. Copy the line and run terrain.view([...]) in the browser
+//   console to return to exactly that view (handy for reporting a bug).
+// =============================================================================
+//
+// =============================================================================
 // [VEGETATION] What changed in this file
 // BEFORE: no plants.
 // NOW: the camera's near plane follows its height above the ground (so
@@ -445,6 +453,7 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'normalMap',                       // [NORMAL MAP]
                            'materialRules', 'ao', 'filmic',    // [MATERIALS+LIGHT]
                            'vegetation', 'trees', 'grass', 'forestCover', 'treeLine', 'treeDistance', // [VEGETATION]
+                           'viewText', // [CAMERA STATS] (read-only text, never rebuilds)
                            'detail', 'detailLevels', 'detailStrength', // [DETAIL NOISE]
                            'splat', 'texScale', 'triplanar', 'heightBlend', // [TEXTURE SPLATTING]
                            'shadows', 'sunElevation', 'sunAzimuth', 'shadowSoftness', // [SHADOWS]
@@ -734,6 +743,10 @@ function frame(now) {
     : 'n/a in this browser';
   statsEl.textContent =
     `fps        ${fps.toFixed(0)}\n` +
+    // [CAMERA STATS] where you are, to share a view: paste this line into the
+    // console as terrain.view([...]) to come back to it.
+    `camera     [${camera.position.map((v) => v.toFixed(1)).join(', ')}, ${camera.yaw.toFixed(3)}, ${camera.pitch.toFixed(3)}]\n` +
+    `above gnd  ${heightAboveGround(camera.position).toFixed(1)} m\n` +
     `speed      ${(camera.speed * camera.speedMultiplier * 3.6).toFixed(0)} km/h (wheel)\n` +
     `gpu frame  ${gpu}\n` +
     `cpu frame  ${cpuMs.toFixed(2)} ms\n` +
@@ -765,6 +778,20 @@ function frame(now) {
 regenerate();
 requestAnimationFrame(frame);
 
+// [CAMERA STATS] The camera view as text, into a box (selected) and the clipboard.
+$('copyView').addEventListener('click', () => {
+  const v = [...camera.position.map((x) => +x.toFixed(1)), +camera.yaw.toFixed(3), +camera.pitch.toFixed(3)];
+  const text = `terrain.view(${JSON.stringify(v)})`;
+  const box = $('viewText');
+  box.style.display = 'block';
+  box.value = text;
+  box.select();
+  navigator.clipboard?.writeText(text).then(() => { $('copyView').textContent = 'Copied: camera view'; }, () => {});
+});
+
 // Handy for experiments in the browser console, e.g.
 //   terrain.camera.position = [0, 150, 0]
-window.terrain = { camera, renderer, params, heightAboveGround, weather }; // [WEATHER] weather
+window.terrain = { camera, renderer, params, heightAboveGround, weather, // [WEATHER] weather
+  // [CAMERA STATS] terrain.view([x, y, z, yaw, pitch]): jump to a view from the stats
+  view([x, y, z, yaw, pitch]) { camera.position = [x, y, z]; camera.yaw = yaw; camera.pitch = pitch; },
+};

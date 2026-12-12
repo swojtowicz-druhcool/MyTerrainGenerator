@@ -84,6 +84,14 @@ Things to try:
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
 
+## Sharing a view
+
+Tagged **`[CAMERA STATS]`**. The stats show the camera as
+`[x, y, z, yaw, pitch]` and its height above the ground. **Copy camera view**
+(under the Vegetation section) puts `terrain.view([...])` in a text box and on
+the clipboard. Paste it into the browser console to come back to exactly that
+view, which is handy for reporting a bug.
+
 ## Step 17 (done): vegetation
 
 Every change is tagged **`[VEGETATION]`**. The new file `src/vegetation.js`

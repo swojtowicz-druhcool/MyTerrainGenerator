@@ -20,7 +20,7 @@
     #panel label output { text-align: right; font-variant-numeric: tabular-nums; }
     #panel select, #panel input[type=number] { width: 100%; box-sizing: border-box; }
     #panel button { width: 100%; margin-top: 8px; padding: 5px; }
-    #stats { margin-top: 8px; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre; color: #9fd; }
+    #stats { margin-top: 8px; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre; color: #9fd; user-select: text; } /* [CAMERA STATS] copyable */
     #panel h2 { font-size: 13px; margin: 12px 0 4px; padding-top: 8px; border-top: 1px solid #444; }
     #panel label.check { display: flex; gap: 6px; }
     kbd { font-size: 11px; color: #aaa; border: 1px solid #555; border-radius: 3px; padding: 0 3px; }
@@ -257,6 +257,10 @@
     <label>Forest cover <input id="forestCover" type="range" min="0" max="1" step="0.01" value="0.5"><output></output></label>
     <label>Tree line <input id="treeLine" type="range" min="0.05" max="0.8" step="0.01" value="0.42"><output></output></label>
     <label>Tree distance (m) <input id="treeDistance" type="range" min="200" max="3000" step="100" value="1200"><output></output></label>
+
+    <!-- [CAMERA STATS] share a view: copy it, paste it into terrain.view([...]) -->
+    <button id="copyView">Copy camera view</button>
+    <input id="viewText" type="text" readonly style="width: 100%; box-sizing: border-box; margin-top: 4px; display: none">
 
     <div id="status"></div>
     <div id="stats"></div>
