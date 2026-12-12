@@ -470,6 +470,7 @@ uniform bool uFilmic;           // soft highlights instead of clipping
 uniform float uSeaLevel;        // 0..1 of Height
 uniform highp sampler2D uWaterMap; // RG32F (water.js); G = nearest water's level on dry land
 uniform float uWaterScale;      // water texels per heightmap texel (0 = no water map)
+uniform highp sampler2D uHeightmap; // (the vertex shader's) to compare with the water surface
 uniform float uDaylight;        // [DAY/NIGHT] atmosphere off: 1 day .. small at night
 ${WEATHER_GLSL} // [WEATHER] wetness, snow cover, rain ripples
 // [ATMOSPHERE] uAtmosphere, uSkyLut, uSunColor, skyColor(), skyAmbient(),
@@ -526,7 +527,21 @@ float heightAboveWater(vec3 p) {
     float c = texelFetch(uWaterMap, clamp(i + ivec2(0, 1), ivec2(0), hi), 0).g;
     float d = texelFetch(uWaterMap, clamp(i + ivec2(1, 1), ivec2(0), hi), 0).g;
     float lake = p.y - mix(mix(a, b, f.x), mix(c, d, f.x), f.y) * uHeightScale;
-    if (lake > -1.0) above = min(above, lake);   // (below it: a lake higher up, not ours)
+    // That level is the NEAREST water's, however far away it is: a hillside
+    // 5 km from a lake, at the lake's height, would get a "beach" contour
+    // line. So also check there's real water close by: in a ring ~1.5
+    // water-map texels around, is the water surface (R) above the ground?
+    bool near = false;
+    float toHeightmap = 1.0 / uWaterScale;
+    for (int k = 0; k < 8; k++) {
+      float angle = float(k) * 0.785398;
+      vec2 s = w + 1.5 * vec2(cos(angle), sin(angle));
+      ivec2 si = clamp(ivec2(s + 0.5), ivec2(0), hi);
+      float water = texelFetch(uWaterMap, si, 0).r;
+      ivec2 gi = clamp(ivec2(vec2(si) * toHeightmap + 0.5), ivec2(0), ivec2(textureSize(uHeightmap, 0) - 1));
+      if (water > texelFetch(uHeightmap, gi, 0).r + 0.0002) near = true;
+    }
+    if (near && lake > -1.0) above = min(above, lake);   // (below it: a lake higher up, not ours)
   }
   return above;
 }
