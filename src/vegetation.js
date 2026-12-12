@@ -123,13 +123,18 @@ vec3 groundNormal(vec2 t) {  // the normal map's (smooth) normal
   vec2 slope = texture(uNormalMap, (t + 0.5) / vec2(textureSize(uNormalMap, 0))).rg;
   return normalize(vec3(-slope.x * uHeightScale, uCellSize, -slope.y * uHeightScale));
 }
-// In (or right next to) a lake, river or the sea?
-bool inWater(vec2 t, float ground) {
-  if (ground < uSeaLevel * uHeightScale + 2.5) return true;
+// In (or right at the edge of) a lake, river or the sea? Compared with the
+// HEIGHTMAP ground, without detail noise: on dry land the water map holds
+// the nearest lake's level, a few metres below the heightmap (water.js),
+// and the detail noise moves the ground by about as much, which made
+// meadows next to lakes count as water.
+bool inWater(vec2 t) {
+  float base = heightBetween(t);
+  if (base < uSeaLevel * uHeightScale + 1.0) return true;
   if (uWaterScale <= 0.0) return false;
   ivec2 hi = textureSize(uWaterMap, 0) - 1;
   float level = texelFetch(uWaterMap, clamp(ivec2(t * uWaterScale + 0.5), ivec2(0), hi), 0).r * uHeightScale;
-  return level > ground - 1.5;
+  return level > base - 0.5;
 }
 
 const uint K1 = 0x8da6b343u, K2 = 0xd8163841u;
@@ -200,7 +205,7 @@ void main() {
 
   float h01 = ground / uHeightScale;
   float density = forestDensity(xz, h01, groundNormal(t).y);
-  if (r.z >= density || inWater(t, ground)) { collapse(); return; }
+  if (r.z >= density || inWater(t)) { collapse(); return; }
 
   bool broadleaf = r2.x < broadleafShare(h01, xz);
   // Tall in the middle of a forest, smaller at its edges and near the tree line.
@@ -277,7 +282,7 @@ void main() {
   // Grass: below the rock line, not steep, not in water or on the beach, less in forests, none under snow.
   float density = (1.0 - smoothstep(0.3, 0.36, h01)) * smoothstep(0.84, 0.9, n.y) * (1.0 - 0.6 * forestDensity(xz, h01, n.y))
                 * (1.0 - uSnowCover);
-  if (r.z >= density || inWater(t, ground + 2.0)) { collapse(); return; }
+  if (r.z >= density || inWater(t)) { collapse(); return; }
 
   // A tuft: 4 blades, each one triangle (base left, base right, tip).
   int blade = gl_VertexID / 3, corner = gl_VertexID % 3;
