@@ -208,6 +208,8 @@ uniform int uGrid;           // instances per side
 uniform float uSpacing;      // metres per cell
 uniform float uTime;
 uniform float uWind;         // m/s
+uniform mat4 uCullViewProj;  // [TREE SHADOWS] the CAMERA's, also in the shadow pass
+uniform vec2 uShadowReach;   // [TREE SHADOWS] shadow pass: where a tree's shadow ends (x, z offset); else 0
 
 ${DETAIL_GLSL}
 ${VEGETATION_GLSL}
@@ -217,6 +219,12 @@ out vec3 vWorldPos;
 out vec3 vNormal;
 out vec3 vColor;
 out float vShade;            // 0 = bottom/inside of a crown .. 1 = top
+
+// Roughly on the camera's screen? (A sphere of ~25 m around p.)
+bool onScreen(vec3 p) {
+  vec4 c = uCullViewProj * vec4(p, 1.0);
+  return c.w > -25.0 && all(lessThanEqual(abs(c.xy), vec2(c.w * 1.1 + 50.0)));
+}
 
 // PROFILES: height (fraction of the tree's height) and radius (same units)
 // of each ring. Rings 0-1: the trunk. Ring 2: the bottom edge of the crown
@@ -245,8 +253,12 @@ void main() {
 
   float ground = groundHeight(t, xz);
   // Cheap test first: is the tree on screen at all? (A sphere of ~25 m.)
-  vec4 c = uViewProj * vec4(xz.x, ground + 12.0, xz.y, 1.0);
-  if (c.w < -25.0 || any(greaterThan(abs(c.xy), vec2(c.w * 1.1 + 50.0)))) { collapse(); return; }
+  // [TREE SHADOWS] Always the camera's screen, also when drawing the view
+  // from the sun: there, a tree counts if it OR the end of its shadow is
+  // on screen (an off-screen tree can shadow what you see).
+  bool visible = onScreen(vec3(xz.x, ground + 12.0, xz.y));
+  if (!visible && uShadowReach != vec2(0.0)) visible = onScreen(vec3(xz.x + uShadowReach.x, ground, xz.y + uShadowReach.y));
+  if (!visible) { collapse(); return; }
 
   float h01 = ground / uHeightScale;
   float density = forestDensity(xz, h01, groundNormal(t).y);
@@ -459,7 +471,7 @@ const UNIFORMS = ['uViewProj', 'uCameraPos', 'uGrid', 'uSpacing', 'uTime', 'uWin
   'uSunDir', 'uShadows', 'uShadowMap', 'uShadowScale', 'uUseAO', 'uAO', 'uAOScale',
   'uFogColor', 'uFogDensity', 'uDaylight', 'uFilmic', 'uSnowCover',
   'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky', 'uOvercast', 'uFlash',
-  'uTreeShadows', 'uTreeShadowMap', 'uTreeShadowMatrix', 'uTreeShadowDepth']; // [TREE SHADOWS]
+  'uTreeShadows', 'uTreeShadowMap', 'uTreeShadowMatrix', 'uTreeShadowDepth', 'uCullViewProj', 'uShadowReach']; // [TREE SHADOWS]
 
 export const TREE_SPACING = 12;   // metres per cell
 export const GRASS_SPACING = 0.5;
@@ -564,6 +576,10 @@ export class Vegetation {
     const grid = Math.ceil(2 * s.treeDistance / TREE_SPACING);
     gl.useProgram(this.treeDepth.p);
     this.setCommon(this.treeDepth, { ...s, viewProj: m });
+    // Where a ~25 m tree's shadow ends: away from the sun, longer when it's low (max 400 m).
+    const flat = Math.max(Math.hypot(L[0], L[2]), 1e-3);
+    const reach = Math.min(25 * flat / L[1], 400) / flat; // shadow length / |L.xz|
+    gl.uniform2f(this.treeDepth.u.uShadowReach, -L[0] * reach, -L[2] * reach);
     gl.uniform1i(this.treeDepth.u.uGrid, grid);
     gl.uniform1f(this.treeDepth.u.uSpacing, TREE_SPACING);
     gl.bindVertexArray(this.treeVao);
@@ -595,6 +611,8 @@ export class Vegetation {
     const gl = this.gl;
     {
       gl.uniformMatrix4fv(u.uViewProj, false, s.viewProj);
+      gl.uniformMatrix4fv(u.uCullViewProj, false, s.cullViewProj || s.viewProj); // [TREE SHADOWS]
+      gl.uniform2f(u.uShadowReach, 0, 0);
       gl.uniform3fv(u.uCameraPos, s.cameraPos);
       gl.uniform1f(u.uTime, s.time % 10000);
       gl.uniform1f(u.uWind, s.wind);

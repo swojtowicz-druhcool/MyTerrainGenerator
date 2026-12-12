@@ -1827,7 +1827,7 @@ export class TerrainRenderer {
     // [TREE SHADOWS] the shadow pass below needs it before the scene).
     // =========================================================================
     const vegState = {
-      viewProj, cameraPos, time, wind: Math.max(1.5, 0.25 * weather.wind), // ground wind (m/s), as for the rain
+      viewProj, cullViewProj: viewProj, cameraPos, time, wind: Math.max(1.5, 0.25 * weather.wind), // ground wind (m/s), as for the rain
       forestCover, treeLine, treeDistance, trees: trees && drawMode !== 'wire',
       grass: grass && drawMode !== 'wire' && lodCameraHeight < 60, // grass only matters when you're low
       gridSize: this.gridSize, cellSize: this.cellSize, halfWorld: this.halfWorld, heightScale,
