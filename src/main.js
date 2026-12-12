@@ -301,7 +301,7 @@ async function regenerate() {
       if (params.thermal) {
         const result = await thermalErosion(erodedHeightfield,
           { heightScale: params.heightScale, worldSize: params.worldSize, angle: params.thermalAngle,
-            iterations: 100, resolution: params.erosionResolution },
+            resolution: params.erosionResolution },
           async (fraction) => {
             statusEl.textContent = `Scree slopes (thermal erosion): ${Math.round(fraction * 100)}%`;
             await nextFrame();
@@ -472,8 +472,8 @@ $('heightScale').addEventListener('change', () => { if (params.thermal) regenera
 const LANDSCAPES = {
   toy:    { size: 257,  worldSize: 1024,  terrainType: 'fbm',    frequency: 3,    octaves: 6, persistence: 0.5,  exponent: 1.6, heightScale: 220 },
   hills:  { size: 513,  worldSize: 4096,  terrainType: 'fbm',    frequency: 0.6,  octaves: 7, persistence: 0.45, exponent: 1.2, heightScale: 300 },
-  alpine: { size: 1025, worldSize: 32768, terrainType: 'ridged', frequency: 0.07, octaves: 8, persistence: 0.45, exponent: 1.3, heightScale: 2500, mountains: 0.5, warp: 0.6 },
-  peaks:  { size: 1025, worldSize: 32768, terrainType: 'ridged', frequency: 0.05, octaves: 8, persistence: 0.45, exponent: 1.4, heightScale: 4000, mountains: 0.75, warp: 0.5 },
+  alpine: { size: 1025, worldSize: 32768, terrainType: 'ridged', frequency: 0.12, octaves: 8, persistence: 0.45, exponent: 1.3, heightScale: 2500, mountains: 0.5, warp: 0.6 },
+  peaks:  { size: 1025, worldSize: 32768, terrainType: 'ridged', frequency: 0.09, octaves: 8, persistence: 0.45, exponent: 1.4, heightScale: 4000, mountains: 0.75, warp: 0.5 },
 };
 let pendingViewpoint = true; // the first terrain gets one too
 $('landscape').addEventListener('change', () => {
@@ -488,14 +488,27 @@ for (const id of ['size', 'worldSize', 'terrainType', 'frequency', 'octaves', 'p
                   'heightScale', 'mountains', 'warp', 'lacunarity']) {
   $(id).addEventListener('input', () => { $('landscape').value = 'custom'; });
 }
-// A view across a valley: a quarter of the way in from the south edge,
-// a bit above the ground, looking north and slightly down.
+// A view from a valley: try spots on a coarse grid; a good one is low
+// ground (above the sea) with the highest mountains rising 3-12 km in
+// front of it (north). Stand a little above the ground there, looking north.
 function goToViewpoint() {
-  const z = params.worldSize * 0.3;
-  const ground = -heightAboveGround([0, 0, z]);
-  camera.position = [0, ground + Math.max(60, params.heightScale * 0.15), z];
+  const W = params.worldSize, H = params.heightScale;
+  const ground = (x, z) => -heightAboveGround([x, 0, z]);
+  const sea = params.seaLevel * H;
+  let best = null;
+  for (let x = -0.35 * W; x <= 0.35 * W; x += W / 16) {
+    for (let z = -0.2 * W; z <= 0.42 * W; z += W / 16) {
+      const here = ground(x, z);
+      if (here < sea + 0.02 * H || here > sea + 0.3 * H) continue; // a valley, not the sea or a peak
+      let view = 0;
+      for (let d = 0.1; d <= 0.4; d += 0.05) view = Math.max(view, ground(x, z - d * W) - here);
+      if (!best || view > best.view) best = { x, z, here, view };
+    }
+  }
+  if (!best) best = { x: 0, z: 0.3 * W, here: Math.max(ground(0, 0.3 * W), sea) };
+  camera.position = [best.x, best.here + Math.max(60, H * 0.08), best.z];
   camera.yaw = 0;
-  camera.pitch = -0.08;
+  camera.pitch = 0.02;
 }
 
 $('randomSeed').addEventListener('click', () => {

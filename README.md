@@ -104,18 +104,30 @@ under 35°.
   fBm, and mountain ranges stand on a raised base above the plains.
 * **Thermal erosion** (`thermalErosion` in `erosion.js`, after the droplets).
   Loose rock slides down until the slope is no steeper than its **angle of
-  repose** (~33° for scree). For 100 passes, every texel that is too far above
-  a neighbour moves half the excess down to it. Cliffs wear back, and **scree
+  repose** (~33° for scree). For 40 passes, every texel that is too far above
+  a neighbour moves part (15%) of the excess down to it. Cliffs wear back, and **scree
   aprons** pile up at their feet. Because an angle needs real metres, it uses
   Height and world size, so with it on, the Height slider rebuilds on release.
 * **Landscape presets** set realistic proportions in one go and move the camera
   to a valley viewpoint. The new default is **Alpine** (32 km, 2500 m peaks,
-  ridges ~14 km apart). "Toy model" is the old default, for comparison.
+  ridges ~8 km apart). "Toy model" is the old default, for comparison.
 
-Measured on the Alpine preset (mountain areas): plain ridged noise has 12% of
-slopes steeper than 40°; after thermal erosion it's 2%, and the scree band
-(30–40°) grows from 19% to 38%. The mean slope is about 24°, close to real
-alpine terrain.
+Measured on the Alpine preset (mountain areas): mean slope about 21°, close
+to real alpine terrain; thermal erosion takes slopes steeper than 40° from 7%
+to 3% and grows the 30–40° (scree) band from 15% to 23%.
+
+What went wrong along the way (worth knowing, it's typical):
+
+* **Dead-straight ridges** across the whole map. Perlin noise lives on a square
+  grid and its zero lines like to follow the grid; ridged noise turns zero
+  lines into crests. Fix: rotate and shift every octave.
+* **Combed streaks** from too much domain warp: a strong warp stretches the
+  small octaves into parallel lines. Keep the warp gentle.
+* **A long straight escarpment** where the mountain mask switched on too
+  sharply. Fix: a wide transition.
+* **Flat-sided pyramids** from running thermal erosion to completion: every
+  big slope ends up at exactly 33°. Real faces are rock and much steeper, so
+  only a fraction of the excess slides each pass.
 
 | Where | What changed |
 |-------|--------------|

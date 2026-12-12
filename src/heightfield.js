@@ -36,9 +36,17 @@ import { createPerlin2D, fbm } from './noise.js';
 
 // [LANDFORMS] Ridged multifractal (Musgrave): sharp crests, smooth valleys.
 // Returns roughly 0..1.
+// Each octave is ROTATED (by ~37 degrees more each time) and shifted.
+// Perlin noise is built on a square grid, and its zero lines like to run
+// along the grid lines; ridged noise turns zero lines into crests, so
+// without the rotation you get dead-straight ridges running exactly
+// north-south or east-west across the whole map.
+const ROT_C = Math.cos(0.65), ROT_S = Math.sin(0.65);
 export function ridged(noise, x, y, octaves, lacunarity, persistence) {
   let sum = 0, amplitude = 1, frequency = 1, norm = 0, weight = 1;
   for (let o = 0; o < octaves; o++) {
+    const rx = x * ROT_C - y * ROT_S + 17.3 * o, ry = x * ROT_S + y * ROT_C + 9.1 * o;
+    x = rx; y = ry;
     let signal = 1 - Math.abs(noise(x * frequency, y * frequency)); // a crest where noise = 0
     signal *= signal;                                              // sharper crest
     signal *= weight;                    // detail only where the previous octave was high
@@ -83,23 +91,25 @@ export function generateHeightfield({ size, worldSize, seed, frequency, octaves,
       // ======================================================================
       // [LANDFORMS] Ridged mountains.
       // ======================================================================
-      // 1. Domain warp: push the lookup position by up to `warp` noise cells,
-      //    with noise twice as big as the terrain's features.
+      // 1. Domain warp: push the lookup position by up to ~`warp`/2 noise
+      //    cells, with smooth noise twice as big as the terrain's features.
+      //    (Too strong and it shears the small octaves into combed streaks.)
       if (warp > 0) {
-        const wx = fbm(warpNoiseX, nx * 0.5, nz * 0.5, 3, 2, 0.5);
-        const wz = fbm(warpNoiseZ, nx * 0.5, nz * 0.5, 3, 2, 0.5);
-        nx += warp * wx * 2;
-        nz += warp * wz * 2;
+        nx += warp * 0.5 * fbm(warpNoiseX, nx * 0.5, nz * 0.5, 2, 2, 0.5);
+        nz += warp * 0.5 * fbm(warpNoiseZ, nx * 0.5, nz * 0.5, 2, 2, 0.5);
       }
-      // 2. Where are the mountains? Noise 4x bigger than the ridges.
-      //    "mountains" 0..1 moves the threshold: more or less of the map.
-      const m = fbm(maskNoise, nx * 0.25, nz * 0.25, 3, 2, 0.5);        // ~ -0.6..0.6
-      const mask = smoothstep(0.35 - 0.7 * mountains, 0.55 - 0.7 * mountains, m);
-      // 3. Lowlands: gentle hills, low. Mountains: ridges on a raised base,
-      //    so mountain ranges also stand higher than the plains around them.
-      const low = 0.12 * (fbm(noise, nx * 0.7, nz * 0.7, Math.min(octaves, 5), lacunarity, persistence) + 0.6);
-      const high = 0.15 + 0.85 * ridged(noise, nx, nz, octaves, lacunarity, persistence);
-      heights[z * size + x] = low + (high - low) * mask;
+      // 2. Where are the mountains? Noise 2x bigger than the ridges, with a
+      //    WIDE transition (a narrow one makes a long, straight escarpment).
+      //    "mountains" 0..1 shifts it: more or less of the map.
+      const m = fbm(maskNoise, nx * 0.5, nz * 0.5, 3, 2, 0.5);           // ~ -0.6..0.6
+      const mask = smoothstep(-0.35, 0.45, m + (mountains - 0.5) * 0.8);
+      // 3. Lowlands: gentle, low hills. Mountains: ridges whose height also
+      //    varies over the range (the "massif" noise), so not every peak
+      //    reaches the same height (that reads as a plateau).
+      const low = 0.1 * (fbm(noise, nx * 0.7, nz * 0.7, Math.min(octaves, 5), lacunarity, persistence) + 0.6);
+      const massif = 0.55 + 0.45 * smoothstep(-0.4, 0.4, fbm(maskNoise, nx * 1.3 + 31.7, nz * 1.3, 2, 2, 0.5));
+      const high = ridged(noise, nx, nz, octaves, lacunarity, persistence) * massif;
+      heights[z * size + x] = low + high * mask;
     }
   }
 

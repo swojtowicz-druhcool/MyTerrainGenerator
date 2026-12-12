@@ -59,6 +59,10 @@
 //     - material piles up at their feet into straight-sloped SCREE APRONS
 //       (talus slopes), the smooth fans under every real mountain face,
 //     - valley floors fill and flatten.
+//   It's deliberately PARTIAL (a small fraction per pass, 40 passes): fully
+//   relaxed, every mountain becomes a smooth 33-degree pyramid, but real
+//   faces are rock, much steeper. Partial: small steep bits settle, aprons
+//   start to form, big faces stay.
 //   Unlike the droplets, this one needs REAL slopes (an angle is an angle),
 //   so it uses the Height slider and the world size: with it on, changing
 //   Height re-runs it (on release).
@@ -131,8 +135,12 @@ function heightAndGradient(map, size, x, z) {
 // metres; angle in degrees; works at `resolution` like the droplets and adds
 // the change back onto the full grid. Returns { heights, stats }.
 // =============================================================================
-export async function thermalErosion(heightfield, { heightScale, worldSize, angle = 33, iterations = 50,
-                                                    resolution = 513 }, onProgress = async () => {}) {
+// rate: how much of the excess slides per pass. Small rate + few passes =
+// PARTIAL relaxation on purpose: real mountain faces are solid rock, far
+// steeper than scree; only loose debris settles to the angle of repose. Run
+// to completion, it planes whole mountains into flat-sided pyramids.
+export async function thermalErosion(heightfield, { heightScale, worldSize, angle = 33, iterations = 40,
+                                                    rate = 0.15, resolution = 513 }, onProgress = async () => {}) {
   const { size, heights } = heightfield;
   const R = Math.min(resolution, size);
   const before = resample(heights, size, R);
@@ -163,9 +171,9 @@ export async function thermalErosion(heightfield, { heightScale, worldSize, angl
           if (excess > 0) { totalExcess += excess; if (excess > maxExcess) maxExcess = excess; }
         }
         if (totalExcess === 0) continue;
-        // Move half of the biggest excess (moving all of it would overshoot:
-        // the neighbour rises as we sink), shared in proportion to excess.
-        const amount = 0.5 * maxExcess;
+        // Move a fraction of the biggest excess (never more than half: the
+        // neighbour rises as we sink), shared in proportion to excess.
+        const amount = rate * maxExcess;
         for (const n of NEIGHBOURS) {
           const excess = h - map[i + n.offset] - n.limit;
           if (excess > 0) change[i + n.offset] += amount * excess / totalExcess;
