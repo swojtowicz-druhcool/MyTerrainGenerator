@@ -301,9 +301,9 @@ void main() {
   }
   vNormal = normalize(vec3(dir.x, 1.5, dir.y));
   float dry = smoothstep(0.15, 0.3, h01 + 0.1 * (r.y - 0.5));
-  vec3 green = mix(vec3(0.05, 0.1, 0.03), vec3(0.13, 0.13, 0.06), dry);
-  vColor = corner == 2 ? green * 1.8 : green;
-  vShade = corner == 2 ? 1.0 : 0.5;
+  vec3 green = mix(vec3(0.11, 0.2, 0.06), vec3(0.22, 0.21, 0.1), dry);
+  vColor = corner == 2 ? green * 1.5 : green;
+  vShade = corner == 2 ? 1.0 : 0.6;
   vWorldPos = p;
   gl_Position = uViewProj * vec4(p, 1.0);
 }
