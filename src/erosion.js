@@ -43,6 +43,26 @@
 // water runs) and how much they left behind (SEDIMENT). The renderer paints
 // with that: sediment becomes sand, flow channels get darker (wet soil).
 // =============================================================================
+//
+// =============================================================================
+// [LANDFORMS] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: only hydraulic erosion (water).
+// NOW: also THERMAL EROSION (thermalErosion below), run after it.
+//   Rock cracks (frost, heat), and loose material slides down until the
+//   slope is no steeper than its ANGLE OF REPOSE: about 30-38 degrees for
+//   scree and gravel (pour sand into a pile: it always makes the same cone).
+//   So, over and over: wherever a texel is higher than a neighbour by more
+//   than that angle allows, move part of the excess down to it.
+//   What that does to the land:
+//     - cliffs and knife-edge noise ridges get worn back,
+//     - material piles up at their feet into straight-sloped SCREE APRONS
+//       (talus slopes), the smooth fans under every real mountain face,
+//     - valley floors fill and flatten.
+//   Unlike the droplets, this one needs REAL slopes (an angle is an angle),
+//   so it uses the Height slider and the world size: with it on, changing
+//   Height re-runs it (on release).
+// =============================================================================
 
 import { mulberry32 } from './noise.js';
 
@@ -104,6 +124,67 @@ function heightAndGradient(map, size, x, z) {
     gx: (ne - nw) * (1 - fz) + (se - sw) * fz,
     gz: (sw - nw) * (1 - fx) + (se - ne) * fx,
   };
+}
+
+// =============================================================================
+// [LANDFORMS] Thermal erosion. heights 0..1; heightScale and worldSize in
+// metres; angle in degrees; works at `resolution` like the droplets and adds
+// the change back onto the full grid. Returns { heights, stats }.
+// =============================================================================
+export async function thermalErosion(heightfield, { heightScale, worldSize, angle = 33, iterations = 50,
+                                                    resolution = 513 }, onProgress = async () => {}) {
+  const { size, heights } = heightfield;
+  const R = Math.min(resolution, size);
+  const before = resample(heights, size, R);
+  const map = before.map((h) => h * heightScale);           // metres
+  const cell = worldSize / (R - 1);                          // metres between texels
+  // The largest height difference allowed between neighbours: straight
+  // neighbours are 1 cell apart, diagonal ones sqrt(2).
+  const tanAngle = Math.tan(angle * Math.PI / 180);
+  const NEIGHBOURS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]
+    .map(([dx, dz]) => ({ offset: dz * R + dx, dx, dz, limit: tanAngle * cell * Math.hypot(dx, dz) }));
+  const change = new Float32Array(R * R);
+  let moved = 0;
+
+  for (let it = 0; it < iterations; it++) {
+    if (it % 10 === 0) await onProgress(it / iterations);
+    change.fill(0);
+    moved = 0;
+    // Every texel looks at its 8 neighbours at the same time (changes go into
+    // a separate array, applied after: no bias from the order we visit them).
+    for (let z = 1; z < R - 1; z++) {
+      for (let x = 1; x < R - 1; x++) {
+        const i = z * R + x;
+        const h = map[i];
+        // How much too steep is it towards each lower neighbour?
+        let totalExcess = 0, maxExcess = 0;
+        for (const n of NEIGHBOURS) {
+          const excess = h - map[i + n.offset] - n.limit;
+          if (excess > 0) { totalExcess += excess; if (excess > maxExcess) maxExcess = excess; }
+        }
+        if (totalExcess === 0) continue;
+        // Move half of the biggest excess (moving all of it would overshoot:
+        // the neighbour rises as we sink), shared in proportion to excess.
+        const amount = 0.5 * maxExcess;
+        for (const n of NEIGHBOURS) {
+          const excess = h - map[i + n.offset] - n.limit;
+          if (excess > 0) change[i + n.offset] += amount * excess / totalExcess;
+        }
+        change[i] -= amount;
+        moved += amount;
+      }
+    }
+    for (let i = 0; i < R * R; i++) map[i] += change[i];
+  }
+  await onProgress(1);
+
+  // The change, back to 0..1 units, added to the full grid (like the droplets).
+  const delta = new Float32Array(R * R);
+  for (let i = 0; i < R * R; i++) delta[i] = map[i] / heightScale - before[i];
+  const fullDelta = R === size ? delta : resample(delta, R, size);
+  const out = new Float32Array(heights.length);
+  for (let i = 0; i < out.length; i++) out[i] = Math.max(0, heights[i] + fullDelta[i]);
+  return { heights: out, stats: { resolution: R, iterations, lastMoved: moved / (R * R) } };
 }
 
 // Erode a copy of `heightfield` ({size, heights 0..1}). Runs in batches and

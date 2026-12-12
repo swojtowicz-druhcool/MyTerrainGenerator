@@ -82,6 +82,60 @@ Things to try:
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
 
+## Step 15 (done): realistic landforms
+
+Every change is tagged **`[LANDFORMS]`**.
+
+The terrain used to read as a model on a table, for two reasons: the
+**shapes** (fBm makes every hill a similar rounded blob) and the
+**proportions** (1 km wide, 220 m tall, hills 300 m apart). Real mountain
+ranges have 1–4 km of relief, main ridges 10–20 km apart, and most slopes
+under 35°.
+
+* **Ridged multifractal noise** (Musgrave). `1 − |noise|` has a sharp crest
+  wherever the noise crosses zero; squared, crests get sharper and valleys
+  wider. Each octave is weighted by the one before it, so detail grows on the
+  ridges and the valleys stay smooth (like real valleys full of sediment).
+* **Domain warping.** Look the noise up at `p + warp(p)` instead of `p`, where
+  the warp is more noise. The ridges bend and branch instead of running
+  straight. It costs two extra low-octave fBm lookups.
+* **A mountain mask.** Very low-frequency noise decides where the mountains
+  are ("Mountains" = how much of the map). Elsewhere the land is low, gentle
+  fBm, and mountain ranges stand on a raised base above the plains.
+* **Thermal erosion** (`thermalErosion` in `erosion.js`, after the droplets).
+  Loose rock slides down until the slope is no steeper than its **angle of
+  repose** (~33° for scree). For 100 passes, every texel that is too far above
+  a neighbour moves half the excess down to it. Cliffs wear back, and **scree
+  aprons** pile up at their feet. Because an angle needs real metres, it uses
+  Height and world size, so with it on, the Height slider rebuilds on release.
+* **Landscape presets** set realistic proportions in one go and move the camera
+  to a valley viewpoint. The new default is **Alpine** (32 km, 2500 m peaks,
+  ridges ~14 km apart). "Toy model" is the old default, for comparison.
+
+Measured on the Alpine preset (mountain areas): plain ridged noise has 12% of
+slopes steeper than 40°; after thermal erosion it's 2%, and the scree band
+(30–40°) grows from 19% to 38%. The mean slope is about 24°, close to real
+alpine terrain.
+
+| Where | What changed |
+|-------|--------------|
+| `src/heightfield.js` | `ridged()` multifractal; terrain type, domain warp, mountain mask |
+| `src/erosion.js` | `thermalErosion()`: angle of repose, scree slopes |
+| `src/main.js` | Thermal erosion as a cache level (noise → droplets → thermal → water); landscape presets and viewpoint; Height rebuilds when thermal is on |
+| `index.html` | Landscape preset, terrain type, Mountains, Warp; Thermal erosion + scree angle; Alpine defaults |
+
+Things to try:
+
+* Landscape: Toy model, then Alpine. Same renderer; the proportions make most
+  of the difference.
+* Terrain type fBm vs Ridged at the Alpine scale: blobs vs ridges.
+* Warp 0 vs 1.2: straight ridges vs bent, branching ones.
+* Thermal erosion off/on (look at the foot of a steep face from low down), and
+  Scree angle 25° (soft, rounded mountains) vs 45° (craggy).
+* Ideas to go further: alternate droplets and thermal passes several times
+  (each shapes the other), let the droplets use the real Height (they assume
+  fixed proportions), sharper rock strata, and glaciers (U-shaped valleys).
+
 ## Step 14 (done): weather
 
 Every change is tagged **`[WEATHER]`**. The new file `src/weather.js` opens
@@ -798,7 +852,13 @@ Recommended order:
 14. ✅ **Weather**. Presets that blend the cloud and haze settings; rain and
     snow as instanced particles wrapped around the camera; wet ground,
     puddles, snow cover that build up over time; lightning.
-15. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+15. ✅ **Realistic landforms**. Ridged multifractal noise with domain warping
+    and a mountain mask; thermal erosion (scree slopes); realistic proportions
+    as presets.
+16. Next: **materials and light**: erosion-driven materials (scree, deposits,
+    aspect), ambient occlusion from the heightmap, filmic tone mapping. Then
+    **vegetation** (instanced trees and grass).
+17. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't

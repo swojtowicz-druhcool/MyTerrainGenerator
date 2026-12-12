@@ -40,9 +40,9 @@
       <select id="size">
         <option value="65">65 × 65</option>
         <option value="129">129 × 129</option>
-        <option value="257" selected>257 × 257</option>
+        <option value="257">257 × 257</option>
         <option value="513">513 × 513</option>
-        <option value="1025">1025 × 1025</option>
+        <option value="1025" selected>1025 × 1025</option>
         <option value="2049">2049 × 2049 (8M tris, ~20 MB)</option>
         <option value="4097">4097 × 4097 (33M tris, ~70 MB)</option>
         <option value="8193">8193 × 8193 (134M tris, ~270 MB, slow to generate)</option>
@@ -51,22 +51,40 @@
     <!-- [WORLD SIZE] -->
     <label>World size
       <select id="worldSize">
-        <option value="1024" selected>1 km</option>
+        <option value="1024">1 km</option>
         <option value="2048">2 km</option>
         <option value="4096">4 km</option>
         <option value="8192">8 km</option>
         <option value="16384">16 km</option>
-        <option value="32768">32 km</option>
+        <option value="32768" selected>32 km</option>
         <option value="65536">64 km</option>
       </select><span></span>
     </label>
     <label>Seed <input id="seed" type="number" value="1337"><span></span></label>
-    <label>Hills / km <input id="frequency" type="range" min="0.05" max="12" step="0.05" value="3"><output></output></label>
-    <label>Octaves <input id="octaves" type="range" min="1" max="10" step="1" value="6"><output></output></label>
-    <label>Persistence <input id="persistence" type="range" min="0.2" max="0.8" step="0.01" value="0.5"><output></output></label>
+    <!-- [LANDFORMS] realistic proportions in one go; ridged mountains -->
+    <label>Landscape
+      <select id="landscape">
+        <option value="toy">Toy model (1 km, 220 m, old default)</option>
+        <option value="hills">Rolling hills (4 km, 300 m)</option>
+        <option value="alpine" selected>Alpine (32 km, 2500 m)</option>
+        <option value="peaks">High peaks (32 km, 4000 m)</option>
+        <option value="custom">Custom</option>
+      </select><span></span>
+    </label>
+    <label>Terrain type
+      <select id="terrainType">
+        <option value="fbm">Rolling hills (fBm)</option>
+        <option value="ridged" selected>Ridged mountains</option>
+      </select><span></span>
+    </label>
+    <label data-type="ridged">Mountains (share of map) <input id="mountains" type="range" min="0" max="1" step="0.05" value="0.5"><output></output></label>
+    <label data-type="ridged">Warp (bends ridges) <input id="warp" type="range" min="0" max="1.5" step="0.05" value="0.6"><output></output></label>
+    <label>Hills / km <input id="frequency" type="range" min="0.01" max="12" step="0.01" value="0.07"><output></output></label>
+    <label>Octaves <input id="octaves" type="range" min="1" max="10" step="1" value="8"><output></output></label>
+    <label>Persistence <input id="persistence" type="range" min="0.2" max="0.8" step="0.01" value="0.45"><output></output></label>
     <label>Lacunarity <input id="lacunarity" type="range" min="1.5" max="3" step="0.05" value="2"><output></output></label>
-    <label>Exponent <input id="exponent" type="range" min="0.5" max="4" step="0.05" value="1.6"><output></output></label>
-    <label>Height (m) <input id="heightScale" type="range" min="0" max="4000" step="10" value="220"><output></output></label>
+    <label>Exponent <input id="exponent" type="range" min="0.5" max="4" step="0.05" value="1.3"><output></output></label>
+    <label>Height (m) <input id="heightScale" type="range" min="0" max="4000" step="10" value="2500"><output></output></label>
     <label>Draw mode
       <select id="drawMode">
         <option value="solid">Solid</option>
@@ -87,6 +105,9 @@
     <h2>Erosion</h2>
     <label class="check"><input id="erosion" type="checkbox" checked> Hydraulic erosion <kbd>R</kbd></label>
     <label>Rain (drops / texel) <input id="erosionDensity" type="range" min="0.05" max="3" step="0.05" value="0.5"><output></output></label>
+    <!-- [LANDFORMS] scree slopes -->
+    <label class="check"><input id="thermal" type="checkbox" checked> Thermal erosion (scree)</label>
+    <label>Scree angle (°) <input id="thermalAngle" type="range" min="20" max="50" step="1" value="33"><output></output></label>
     <label>Erosion + water grid
       <select id="erosionResolution">
         <option value="257">257 × 257 (fast, broad)</option>
@@ -240,6 +261,7 @@
       Atmosphere: 32 km world, Sun elevation 3°, toggle K; drop Visibility for haze.<br>
       Clouds: Height 1500 m and Cloud base 1000 m, fly up through them (E); toggle U.<br>
       Day/night: drag Time of day to 21:00 for dusk, 23:00 for moonlight and stars; Y stops the clock.<br>
+      Landscape: Toy model vs Alpine; Terrain type fBm vs Ridged; toggle Thermal erosion and fly along a cliff foot.<br>
       Weather: X cycles presets; Rain, wait for puddles, fly low; Snow, watch the snow line come down.
     </div>
   </div>
