@@ -174,6 +174,33 @@
 // =============================================================================
 //
 // =============================================================================
+// [MATERIALS+LIGHT] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: materials came from height and slope only (sand in a band near
+//   the bottom of the height range, anywhere there was sediment, too), and
+//   every point got the same sky light, so valleys were as bright as
+//   hilltops and very bright things clipped to flat white.
+// NOW (all in the terrain fragment shader, "Realistic materials" toggles
+//   the material part, so you can compare):
+//   - MATERIALS from what the terrain DID and where it IS:
+//       beaches only a few metres above the nearest water (sea, lake or
+//       river: the water map's second channel); sediment = lush grass on
+//       flat valley floors, scree on slopes; rock from ~35 degrees; a
+//       scree band (28-38 degrees) above the grass line; ASPECT: snow comes
+//       lower on north-facing slopes, grass is drier on south-facing ones;
+//       large-scale colour variation of the grass (lush low and wet, dry and
+//       yellow-brown high up); rock STRATA (bands in height) and dark
+//       streaks where water runs down rock.
+//   - AMBIENT OCCLUSION (ao.js): the sky light is scaled by how much sky
+//     each point sees; the hidden part sees terrain instead, which adds a
+//     little BOUNCE light (sunlit ground reflecting).
+//   - FILMIC HIGHLIGHTS: colours above 0.7 are compressed smoothly
+//     towards 1 instead of being clipped (the "shoulder" of a film curve):
+//     sunlit snow keeps its shading.
+//   - Debug: Tint "Ambient occlusion" shows the sky visibility.
+// =============================================================================
+//
+// =============================================================================
 // [WEATHER] What changed in this file
 // -----------------------------------------------------------------------------
 // BEFORE: the ground was always dry, water waves only moved with the flow
@@ -212,6 +239,7 @@ import { Atmosphere, ATMOSPHERE_GLSL } from './atmosphere.js'; // [ATMOSPHERE]
 import { Clouds, CLOUD_GLSL, CLOUD_UNIFORMS } from './clouds.js'; // [CLOUDS]
 import { mainLight, anglesOf, sunFromAngles } from './daynight.js'; // [DAY/NIGHT]
 import { Precipitation, WEATHER_GLSL } from './weather.js'; // [WEATHER]
+import { TerrainAO } from './ao.js'; // [MATERIALS+LIGHT]
 import { DETAIL_GLSL, DETAIL_WAVELENGTH, MAX_DETAIL_OCTAVES, EXTRA_NORMAL_OCTAVES, detailBound } from './detail.js'; // [DETAIL NOISE]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
@@ -432,6 +460,16 @@ uniform bool uUseErosionMap;
 uniform sampler2D uErosionMap;  // RG8: R = water flow, G = sediment (erosion.js)
 uniform float uErosionScale;    // erosion-map texels per heightmap texel
 uniform bool uShowErosion;      // debug view
+// [MATERIALS+LIGHT]
+uniform bool uMaterialRules;    // false = the old height/slope rules
+uniform bool uUseAO;
+uniform sampler2D uAO;          // R8: sky visibility (ao.js)
+uniform float uAOScale;         // AO texels per heightmap texel
+uniform bool uShowAO;           // debug view
+uniform bool uFilmic;           // soft highlights instead of clipping
+uniform float uSeaLevel;        // 0..1 of Height
+uniform highp sampler2D uWaterMap; // RG32F (water.js); G = nearest water's level on dry land
+uniform float uWaterScale;      // water texels per heightmap texel (0 = no water map)
 uniform float uDaylight;        // [DAY/NIGHT] atmosphere off: 1 day .. small at night
 ${WEATHER_GLSL} // [WEATHER] wetness, snow cover, rain ripples
 // [ATMOSPHERE] uAtmosphere, uSkyLut, uSunColor, skyColor(), skyAmbient(),
@@ -471,6 +509,33 @@ vec4 sampleMaterial(float layer, Proj top, Proj sideX, Proj sideZ, vec3 blend) {
   if (blend.y > 0.01) c += blend.y * sampleProj(top, layer);
   if (blend.z > 0.01) c += blend.z * sampleProj(sideZ, layer);
   return c;
+}
+
+// [MATERIALS+LIGHT] Metres above the nearest water: the sea, or the lake or
+// river the water map says is nearest (bilinear, by hand: float textures
+// can't be filtered everywhere).
+float heightAboveWater(vec3 p) {
+  float above = p.y - uSeaLevel * uHeightScale;
+  if (uWaterScale > 0.0) {
+    vec2 w = (p.xz + uHalfWorld) / uCellSize * uWaterScale;
+    ivec2 i = ivec2(floor(w));
+    vec2 f = w - floor(w);
+    ivec2 hi = ivec2(textureSize(uWaterMap, 0) - 1);
+    float a = texelFetch(uWaterMap, clamp(i, ivec2(0), hi), 0).g;
+    float b = texelFetch(uWaterMap, clamp(i + ivec2(1, 0), ivec2(0), hi), 0).g;
+    float c = texelFetch(uWaterMap, clamp(i + ivec2(0, 1), ivec2(0), hi), 0).g;
+    float d = texelFetch(uWaterMap, clamp(i + ivec2(1, 1), ivec2(0), hi), 0).g;
+    float lake = p.y - mix(mix(a, b, f.x), mix(c, d, f.x), f.y) * uHeightScale;
+    if (lake > -1.0) above = min(above, lake);   // (below it: a lake higher up, not ours)
+  }
+  return above;
+}
+
+// [MATERIALS+LIGHT] Filmic "shoulder": unchanged up to 0.7, then a smooth
+// curve that approaches 1 instead of clipping at it.
+vec3 filmic(vec3 c) {
+  vec3 over = max(c - 0.7, 0.0);
+  return min(c, 0.7) + 0.3 * (1.0 - exp(-over / 0.3));
 }
 
 void main() {
@@ -550,10 +615,24 @@ void main() {
     slopeRule += 0.06 * gradientNoise(q * 1.3 + 50.0).x;
   }
   vec4 w = vec4(1.0, 0.0, 0.0, 0.0);                                  // sand
-  w = mix(w, vec4(0.0, 1.0, 0.0, 0.0), smoothstep(0.02, 0.08, hRule)); // grass
+  // [MATERIALS+LIGHT] ASPECT: which way the slope faces. World z points
+  // south, so a north-facing slope has n.z < 0. North faces get less sun:
+  // snow lies lower there (we pretend they're higher), south faces dry out.
+  float northFacing = uMaterialRules ? clamp(-n.z / max(length(n.xz), 0.2), -1.0, 1.0) * smoothstep(0.02, 0.15, slope) : 0.0;
+  float snowRule = hRule + 0.06 * northFacing;
+  // [MATERIALS+LIGHT] BEFORE: sand in a band of HEIGHT (the bottom 2-8% of
+  // the range: 50-200 m on a 2500 m map). NOW: only within a few metres of
+  // the nearest water: beaches and river gravel.
+  float beach = uMaterialRules
+    ? 1.0 - smoothstep(1.5, 5.0, heightAboveWater(vWorldPos) + 2.0 * gradientNoise(vWorldPos.xz / 23.0).x)
+    : 1.0 - smoothstep(0.02, 0.08, hRule);
+  w = mix(w, vec4(0.0, 1.0, 0.0, 0.0), 1.0 - beach);                  // grass
   w = mix(w, vec4(0.0, 0.0, 1.0, 0.0), smoothstep(0.35, 0.55, hRule)); // rock
-  w = mix(w, vec4(0.0, 0.0, 0.0, 1.0), smoothstep(0.70, 0.80, hRule)); // snow
-  w = mix(w, vec4(0.0, 0.0, 1.0, 0.0), smoothstep(0.25, 0.45, slopeRule)); // steep = rock
+  w = mix(w, vec4(0.0, 0.0, 0.0, 1.0), smoothstep(0.70, 0.80, snowRule)); // snow
+  // [MATERIALS+LIGHT] Steep = rock: BEFORE from 41-56 degrees (0.25-0.45);
+  // grass doesn't hold on 40-degree slopes. NOW from 35-45 degrees.
+  if (uMaterialRules) w = mix(w, vec4(0.0, 0.0, 1.0, 0.0), smoothstep(0.17, 0.29, slopeRule));
+  else w = mix(w, vec4(0.0, 0.0, 1.0, 0.0), smoothstep(0.25, 0.45, slopeRule)); // steep = rock
 
   // [EROSION] Where the droplets left sediment, the ground is sand/gravel
   // (not on snow). The flow is used further down, to darken wet ground.
@@ -563,6 +642,12 @@ void main() {
     vec2 uv = (texel * uErosionScale + 0.5) / vec2(textureSize(uErosionMap, 0));
     erosion = texture(uErosionMap, uv).rg;
     float sediment = smoothstep(0.15, 0.6, erosion.g) * (1.0 - w.w);
+    // [MATERIALS+LIGHT] BEFORE: sediment = sand everywhere (blotchy sand
+    // patches on hillsides). NOW: on flat valley floors it's fertile soil
+    // (grass, made lusher below); on slopes it's loose debris (rock/scree).
+    if (uMaterialRules) w = mix(w, mix(vec4(0.0, 1.0 - w.w, 0.0, w.w), vec4(0.0, 0.0, 1.0 - w.w, w.w),
+                                       smoothstep(0.06, 0.15, slope)), sediment);
+    else
     w = mix(w, vec4(1.0 - w.w, 0.0, 0.0, w.w), sediment);
   }
 
@@ -628,6 +713,32 @@ void main() {
   // [EROSION] Water channels: darker, damp soil (less on snow and rock).
   albedo *= 1.0 - 0.35 * smoothstep(0.2, 0.9, erosion.r) * (w.x + w.y);
 
+  // [MATERIALS+LIGHT] Colour variation that the 4 tiling textures can't give.
+  if (uMaterialRules) {
+    vec2 q = vWorldPos.xz;
+    float big = gradientNoise(q / 900.0).x + 0.5 * gradientNoise(q / 260.0).x;
+    // GRASS: real grass is darker and less saturated than the texture.
+    // Lush (deep green) low down and where water collects; dry (yellow-
+    // brown) high up, on south faces and in patches.
+    float dryness = clamp(0.35 + 1.3 * (h - 0.25) - 0.35 * northFacing + 0.45 * big
+                          - 0.6 * smoothstep(0.1, 0.7, erosion.r + erosion.g), 0.0, 1.0);
+    vec3 grassTint = mix(vec3(0.72, 0.85, 0.66), vec3(1.15, 1.02, 0.66), dryness);
+    float grey = dot(albedo, vec3(0.3, 0.59, 0.11));
+    albedo = mix(albedo, mix(vec3(grey), albedo, 0.8) * grassTint, w.y);
+    // ROCK: strata (layers of different rock, bands in height, bent by
+    // noise; faded where the bands would be smaller than a pixel), and dark
+    // streaks where water runs down it.
+    float bandFade = 1.0 - smoothstep(1.5, 4.0, fwidth(vWorldPos.y));
+    float strata = sin(vWorldPos.y / 6.0 + 3.0 * gradientNoise(q / 180.0).x) * 0.5 + 0.5;
+    albedo *= mix(1.0, 0.82 + 0.3 * strata, w.z * 0.7 * bandFade);
+    albedo *= 1.0 - 0.3 * smoothstep(0.3, 0.9, erosion.r) * w.z;
+    // SCREE: on rock at 28-38 degrees above the grass line: loose, lighter,
+    // greyer broken rock (the aprons thermal erosion made).
+    float scree = w.z * smoothstep(0.11, 0.14, slope) * (1.0 - smoothstep(0.2, 0.24, slope)) * smoothstep(0.25, 0.4, hRule);
+    albedo = mix(albedo, vec3(dot(albedo, vec3(0.33))) * vec3(1.18, 1.16, 1.12) + 0.02, scree);
+    albedo *= 0.92 + 0.16 * smoothstep(-0.8, 0.8, big); // and broad light/dark patches everywhere
+  }
+
   // [WEATHER] WET GROUND is darker: water fills the pores, so less light
   // scatters back out of the surface. Snow doesn't (it's snow).
   // PUDDLES: on flat ground, where noise says so (more where the erosion
@@ -663,6 +774,14 @@ void main() {
     albedo = mix(albedo, vec3(1.0, 0.3, 0.6), erosion.g);
   }
 
+  // [MATERIALS+LIGHT] Sky visibility from the AO map (1 = open sky).
+  float skyVisible = 1.0;
+  if (uUseAO) {
+    vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
+    vec2 uv = (texel * uAOScale + 0.5) / vec2(textureSize(uAO, 0));
+    skyVisible = texture(uAO, uv).r;
+  }
+
   // --- Simple lighting: Lambert diffuse + sky ambient ---
   float diffuse = max(dot(n, uSunDir), 0.0);
   float sunVisible = 1.0; // [WEATHER] shadow x cloud shadow, kept for the puddles' glints
@@ -680,11 +799,21 @@ void main() {
   diffuse *= sunVisible;
   // [ATMOSPHERE] BEFORE: always the fixed colours of the "else" branch.
   // NOW: sunlight coloured by the air it crossed, ambient = the average sky.
+  // [MATERIALS+LIGHT] BEFORE: ambient = skyAmbient() * 0.6 everywhere.
+  // NOW: sky light x how much sky it sees (a bit more of it: the average
+  // point doesn't see all of the sky), plus BOUNCE light for the rest: the
+  // terrain it sees instead, lit by the sun and sky, reflecting ~20%.
   vec3 lit;
-  if (uAtmosphere) lit = albedo * (uSunColor * diffuse + skyAmbient() * 0.6);
+  vec3 skyLight = uAtmosphere ? skyAmbient() : vec3(0.25, 0.30, 0.40) * mix(0.1, 1.0, uDaylight);
+  vec3 sunLight = uAtmosphere ? uSunColor : vec3(1.0, 0.95, 0.85) * uDaylight;
+  vec3 bounce = 0.2 * (sunLight * max(uSunDir.y, 0.0) * 0.6 + skyLight * 0.7);
+  vec3 ambient = uUseAO ? skyLight * 0.72 * skyVisible + bounce * (1.0 - skyVisible)
+                        : skyLight * (uAtmosphere ? 0.6 : 1.0);
+  if (uAtmosphere) lit = albedo * (uSunColor * diffuse + ambient);
   else lit = albedo * (vec3(1.0, 0.95, 0.85) * diffuse * uDaylight +            // [DAY/NIGHT] * uDaylight
-                       vec3(0.25, 0.30, 0.40) * mix(0.1, 1.0, uDaylight) + uFlash * 0.5); // [WEATHER] + flash
-  bool debugView = uChunkTint != vec3(0.0) || uShowWeights || uShowErosion;
+                       ambient + uFlash * 0.5); // [WEATHER] + flash [MATERIALS+LIGHT] ambient was the fixed colour
+  if (uShowAO) lit = vec3(skyVisible);  // [MATERIALS+LIGHT] debug
+  bool debugView = uChunkTint != vec3(0.0) || uShowWeights || uShowErosion || uShowAO;
 
   // [WEATHER] REFLECTIONS on wet ground. A puddle is a flat mirror (its
   // normal is straight up, plus rain ripples); wet ground is only a little
@@ -705,7 +834,8 @@ void main() {
 
   // [ATMOSPHERE] BEFORE: always the distance fog below. NOW: aerial perspective.
   if (uAtmosphere && !debugView) {
-    outColor = vec4(aerialPerspective(lit, uCameraPos, vWorldPos), 1.0);
+    vec3 seen = aerialPerspective(lit, uCameraPos, vWorldPos);
+    outColor = vec4(uFilmic ? filmic(seen) : seen, 1.0); // [MATERIALS+LIGHT] filmic
     return;
   }
 
@@ -713,7 +843,8 @@ void main() {
   float dist = length(vWorldPos - uCameraPos);
   float fog = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
   if (debugView) fog = 0.0; // [GEOMIPMAPPING] debug views: no fog
-  outColor = vec4(mix(lit, uFogColor, fog), 1.0);
+  vec3 color = mix(lit, uFogColor, fog);
+  outColor = vec4(uFilmic && !debugView ? filmic(color) : color, 1.0); // [MATERIALS+LIGHT] filmic
 }
 `;
 
@@ -1010,6 +1141,9 @@ export class TerrainRenderer {
                         // [ATMOSPHERE]
                         'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky',
                         'uDaylight', // [DAY/NIGHT]
+                        // [MATERIALS+LIGHT]
+                        'uMaterialRules', 'uUseAO', 'uAO', 'uAOScale', 'uShowAO', 'uFilmic',
+                        'uSeaLevel', 'uWaterMap', 'uWaterScale',
                         ...WEATHER_UNIFORMS, // [WEATHER]
                         ...CLOUD_UNIFORMS]) { // [CLOUDS]
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
@@ -1038,6 +1172,7 @@ export class TerrainRenderer {
     // [SHADOWS] The shadow-map builder, and a counter that changes with every
     // new terrain (so the shadow map knows it must be rebuilt).
     this.shadows = new TerrainShadows(gl);
+    this.ao = new TerrainAO(gl); // [MATERIALS+LIGHT] sky visibility map
     this.atmosphere = new Atmosphere(gl); // [ATMOSPHERE] sky texture + sky shader
     this.clouds = new Clouds(gl, ATMOSPHERE_GLSL); // [CLOUDS] framebuffers + cloud shaders
     this.precipitation = new Precipitation(gl, ATMOSPHERE_GLSL); // [WEATHER] rain and snow particles
@@ -1380,7 +1515,8 @@ export class TerrainRenderer {
            sunDir: givenSunDir, moonDir = [0, -1, 0], moonIllumination = 0, starMatrix, // [DAY/NIGHT]
            clouds, cloudCoverage, cloudBase, cloudThickness, cloudSize, cloudDensity, // [CLOUDS]
            cloudWind, cloudResolution,
-           weather = CALM }) { // [WEATHER] weather.js Weather.frame()
+           weather = CALM, // [WEATHER] weather.js Weather.frame()
+           materialRules = true, ao = true, filmic = true }) { // [MATERIALS+LIGHT]
     const gl = this.gl;
     // [WEATHER] Atmosphere off: the fog greys with overcast and flashes.
     // BEFORE: const fog = [0.62, 0.74, 0.86];
@@ -1541,6 +1677,14 @@ export class TerrainRenderer {
       });
     }
 
+    // [MATERIALS+LIGHT] The sky-visibility map: rebuilt only when the
+    // terrain or Height changes (it doesn't depend on the sun).
+    let aoRebuilt = false;
+    if (ao) {
+      aoRebuilt = this.ao.update({ heightmap: this.heightmap, gridSize: this.gridSize, cellSize: this.cellSize,
+                                   heightScale, terrainVersion: this.terrainVersion });
+    }
+
     // [ATMOSPHERE] Sun colour + (if the sun, haze or camera height changed)
     // a new sky texture. Then the sky itself, behind everything: BEFORE, the
     // clear colour above was the sky.
@@ -1645,6 +1789,23 @@ export class TerrainRenderer {
     gl.uniform1i(this.uniforms.uUseErosionMap, this.erosionMap ? 1 : 0);
     gl.uniform1f(this.uniforms.uErosionScale, (this.erosionSize - 1) / (this.gridSize - 1));
     gl.uniform1i(this.uniforms.uShowErosion, tintMode === 'erosion' && this.erosionMap ? 1 : 0);
+
+    // [MATERIALS+LIGHT] AO map on unit 8, the water map (beaches) on unit 5.
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_2D, this.ao.texture);
+    gl.uniform1i(this.uniforms.uAO, 8);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, this.waterMap);
+    gl.uniform1i(this.uniforms.uWaterMap, 5);
+    gl.activeTexture(gl.TEXTURE0);
+    const useAO = ao && !!this.ao.texture;
+    gl.uniform1i(this.uniforms.uUseAO, useAO ? 1 : 0);
+    gl.uniform1f(this.uniforms.uAOScale, (this.ao.size - 1) / (this.gridSize - 1));
+    gl.uniform1i(this.uniforms.uShowAO, tintMode === 'ao' && useAO ? 1 : 0);
+    gl.uniform1i(this.uniforms.uMaterialRules, materialRules ? 1 : 0);
+    gl.uniform1i(this.uniforms.uFilmic, filmic ? 1 : 0);
+    gl.uniform1f(this.uniforms.uSeaLevel, seaLevel);
+    gl.uniform1f(this.uniforms.uWaterScale, this.waterMap ? (this.waterSize - 1) / (this.gridSize - 1) : 0);
 
     // [GPU HEIGHTMAP] BEFORE: each chunk bound its own VAO inside the loop.
     // NOW: every chunk uses the same grid, so bind it once for all of them.
@@ -1824,6 +1985,7 @@ export class TerrainRenderer {
       cloudImage: cloudSettings.enabled ? [this.clouds.cloudWidth, this.clouds.cloudHeight] : null, // [CLOUDS]
       lightIsMoon: light.useMoon, // [DAY/NIGHT]
       particles: this.precipitation.count, // [WEATHER]
+      aoRebuilt, aoSize: this.ao.size, // [MATERIALS+LIGHT]
     };
   }
 

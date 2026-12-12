@@ -36,6 +36,7 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 4h | `src/atmosphere.js` | Atmospheric scattering: the sky texture, sunlight colour, aerial perspective, the sky shader |
 | 4i | `src/clouds.js` | Volumetric clouds: 3D noise, the ray march, the scene framebuffer, compositing |
 | 4j | `src/daynight.js` | Day/night: sun and moon positions from time, latitude and season; star rotation; which light is the main one |
+| 4l | `src/ao.js` | Ambient occlusion: how much sky each point sees, baked from the heightmap on the GPU |
 | 4k | `src/weather.js` | Weather: presets and transitions, wet ground and snow cover over time, lightning, rain/snow particles |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
@@ -81,6 +82,70 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Step 16 (done): materials and light
+
+Every change is tagged **`[MATERIALS+LIGHT]`**. The new file `src/ao.js` opens
+with an explanation.
+
+**Light.**
+
+* **Ambient occlusion** (`ao.js`). About half the light outdoors comes from
+  the whole sky, and until now every point got all of it, so valleys and
+  gullies were as bright as hilltops and the land looked flat. A GPU pass now
+  bakes **sky visibility** into a texture. For each texel it looks in 16
+  directions, walks out over the heightmap to find the horizon angle `h`, and
+  averages `1 − sin(h)`, the part of that slice of sky above the horizon.
+  Slopes count too (uphill, the horizon is high), so this replaces "sky light
+  depends on which way the surface faces". It's the most expensive pass we run
+  (16 × 32 lookups per texel), so it's baked once and rebuilt only when the
+  terrain or Height changes, never per frame.
+* **Bounce light.** What a point doesn't see of the sky, it sees of terrain,
+  which reflects about 20% of its sun and sky light. So the hidden part gets
+  that instead of black.
+* **Filmic highlights.** Colours above 0.7 are compressed smoothly towards 1
+  (the "shoulder" of a film response curve) instead of clipping, so sunlit
+  snow keeps its shading.
+
+**Materials.** Decided by what the terrain *did* and where it *is*, not just
+height and slope:
+
+* **Beaches** only within a few metres of the nearest water. The water map's
+  second channel already holds the nearest lake or river level for dry land.
+  Before, sand was a height band: 50–200 m of sand on a 2500 m map.
+* **Sediment** from the erosion map: on flat valley floors it's fertile soil
+  (lush grass); on slopes it's loose debris (rock). Before, it was sand
+  everywhere, which made the blotchy sand patches on hillsides.
+* **Rock from 35°** (was 41°: grass doesn't hold on a 40° slope), and a
+  lighter, greyer **scree** band at 28–38° above the grass line.
+* **Aspect**: world z points south, so north-facing slopes have `n.z < 0`.
+  Snow comes lower there, and grass is drier on south faces.
+* **Grass colour** varies on a large scale: deep green low down and where water
+  collects, yellow-brown high up and on sunny slopes. It's also darker and less
+  saturated, closer to real grass.
+* **Rock strata**: bands in height, bent by noise and faded out where they'd be
+  smaller than a pixel. Plus dark streaks where water runs down rock.
+
+"Realistic materials" (I) switches back to the old rules, so you can compare.
+
+| Where | What changed |
+|-------|--------------|
+| `src/ao.js` | **New.** `TerrainAO`: horizon-based sky visibility, a GPU pass into an R8 texture with mipmaps |
+| `src/renderer.js` | Terrain shader: material rules (beaches, sediment, rock angle, scree, aspect, grass tint, strata, streaks), AO + bounce ambient, filmic shoulder, AO debug tint; binds the AO map (unit 8) and water map (unit 5) for the terrain |
+| `src/main.js`, `index.html` | Realistic materials (I), Ambient occlusion (J), Filmic highlights; Tint: Ambient occlusion; stats |
+
+Things to try:
+
+* From the valley viewpoint, toggle J: the valleys and the creases between
+  ridges get their depth back. Tint: Ambient occlusion shows the map itself.
+* Toggle I: the sand patches on the hills come back, the snow line flattens,
+  and the grass turns one uniform green.
+* Fly round a mountain: more snow on its north side.
+* Sun elevation 5°: with AO, the shadowed valleys aren't flat grey any more.
+* Ideas to go further: a 5th material layer for scree/gravel, bent normals
+  (the *direction* of the open sky), snow that's blue in shadow, specular
+  highlights on wet rock and snow, a proper HDR pipeline (render in floating
+  point, one tone-mapping pass at the end).
 
 ## Step 15 (done): realistic landforms
 
@@ -867,10 +932,10 @@ Recommended order:
 15. ✅ **Realistic landforms**. Ridged multifractal noise with domain warping
     and a mountain mask; thermal erosion (scree slopes); realistic proportions
     as presets.
-16. Next: **materials and light**: erosion-driven materials (scree, deposits,
-    aspect), ambient occlusion from the heightmap, filmic tone mapping. Then
-    **vegetation** (instanced trees and grass).
-17. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+16. ✅ **Materials and light**. Materials from erosion, water, slope and aspect;
+    ambient occlusion baked from the heightmap with bounce light; filmic highlights.
+17. Next: **vegetation** (instanced trees and grass, a tree line).
+18. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't

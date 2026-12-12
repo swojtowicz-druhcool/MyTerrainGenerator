@@ -13,6 +13,16 @@ import { celestial, anglesOf } from './daynight.js'; // [DAY/NIGHT]
 import { Weather, WEATHER_SLIDERS } from './weather.js'; // [WEATHER]
 
 // =============================================================================
+// [MATERIALS+LIGHT] What changed in this file
+// BEFORE: nothing to set for materials or ambient light.
+// NOW: three instant toggles in the Lighting section, passed to
+//   renderer.render(): Realistic materials (I), Ambient occlusion (J),
+//   Filmic highlights; and a Tint option that shows the AO map. The stats
+//   count how often the AO map was rebuilt (only when the terrain or Height
+//   changes).
+// =============================================================================
+//
+// =============================================================================
 // [LANDFORMS] What changed in this file
 // BEFORE: one kind of terrain (fBm), and defaults that made a 1 km world
 //   with 220 m hills: it looked like a model on a table.
@@ -166,6 +176,10 @@ function readParams() {
   params.lodDistance = parseFloat($('lodDistance').value);
   params.morph = $('morph').checked;
   params.normalMap = $('normalMap').checked; // [NORMAL MAP]
+  // [MATERIALS+LIGHT]
+  params.materialRules = $('materialRules').checked;
+  params.ao = $('ao').checked;
+  params.filmic = $('filmic').checked;
   // [DETAIL NOISE]
   params.detail = $('detail').checked;
   params.detailLevels = parseInt($('detailLevels').value, 10);
@@ -412,6 +426,7 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'heightScale',                     // [GPU HEIGHTMAP] instant now
                            'lodMode', 'lodDistance', 'morph', // [CDLOD]
                            'normalMap',                       // [NORMAL MAP]
+                           'materialRules', 'ao', 'filmic',    // [MATERIALS+LIGHT]
                            'detail', 'detailLevels', 'detailStrength', // [DETAIL NOISE]
                            'splat', 'texScale', 'triplanar', 'heightBlend', // [TEXTURE SPLATTING]
                            'shadows', 'sunElevation', 'sunAzimuth', 'shadowSoftness', // [SHADOWS]
@@ -529,7 +544,8 @@ window.addEventListener('keydown', (e) => {
                    KeyO: 'water',                                                    // [WATER] O
                    KeyK: 'atmosphere',                                               // [ATMOSPHERE] K
                    KeyU: 'clouds',                                                   // [CLOUDS] U
-                   KeyY: 'clock' }[e.code];                                          // [DAY/NIGHT] Y
+                   KeyY: 'clock',                                                    // [DAY/NIGHT] Y
+                   KeyI: 'materialRules', KeyJ: 'ao' }[e.code];                      // [MATERIALS+LIGHT] I, J
   // [WEATHER] X: next weather preset.
   if (e.code === 'KeyX') {
     const select = $('weatherPreset');
@@ -559,6 +575,7 @@ let last = performance.now();
 let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0, selectMs = 0;
 let shadowRebuilds = 0; // [SHADOWS] how often the shadow map was rebuilt
 let skyRebuilds = 0;    // [ATMOSPHERE] how often the sky texture was rebuilt
+let aoRebuilds = 0;     // [MATERIALS+LIGHT] how often the AO map was rebuilt
 let frozenCameraPos = null; // [GEOMIPMAPPING] LOD distances measured from here when frozen
 
 function frame(now) {
@@ -674,7 +691,12 @@ function frame(now) {
     cloudWind: params.cloudWind,
     cloudResolution: params.cloudResolution,
     weather: weather.frame(params), // [WEATHER]
+    // [MATERIALS+LIGHT]
+    materialRules: params.materialRules,
+    ao: params.ao,
+    filmic: params.filmic,
   });
+  if (r.aoRebuilt) aoRebuilds++; // [MATERIALS+LIGHT]
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
   selectMs = selectMs * 0.9 + r.selectMs * 0.1;
   if (r.shadowRebuilt) shadowRebuilds++; // [SHADOWS]
@@ -703,6 +725,7 @@ function frame(now) {
     // number stay still while you fly, and climb while you drag the sun.
     (params.shadows ? `shadow map ${r.shadowSize}², rebuilt ${shadowRebuilds}×\n` : '') +
     (params.atmosphere ? `sky texture 128×64, rebuilt ${skyRebuilds}×\n` : '') + // [ATMOSPHERE]
+    (params.ao ? `ao map     ${r.aoSize}², rebuilt ${aoRebuilds}×\n` : '') + // [MATERIALS+LIGHT]
     (r.cloudImage ? `clouds     ${r.cloudImage[0]}×${r.cloudImage[1]} image\n` : '') + // [CLOUDS]
     (params.clock ? `light      ${r.lightIsMoon ? 'moon' : 'sun'}\n` : '') + // [DAY/NIGHT]
     (r.particles ? `${params.snowing ? 'snowflakes' : 'raindrops '} ${r.particles.toLocaleString()} (1 draw call)\n` : '') + // [WEATHER]

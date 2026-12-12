@@ -137,6 +137,7 @@
         <option value="lod">LOD level</option>
         <option value="materials">Materials (splat weights)</option> <!-- [TEXTURE SPLATTING] -->
         <option value="erosion">Erosion (flow + sediment)</option> <!-- [EROSION] -->
+        <option value="ao">Ambient occlusion (sky visibility)</option> <!-- [MATERIALS+LIGHT] -->
       </select><span></span>
     </label>
 
@@ -165,6 +166,10 @@
     <!-- [NORMAL MAP] per-pixel lighting from a slope texture -->
     <h2>Lighting</h2>
     <label class="check"><input id="normalMap" type="checkbox" checked> Normal map <kbd>N</kbd></label>
+    <!-- [MATERIALS+LIGHT] -->
+    <label class="check"><input id="materialRules" type="checkbox" checked> Realistic materials <kbd>I</kbd></label>
+    <label class="check"><input id="ao" type="checkbox" checked> Ambient occlusion <kbd>J</kbd></label>
+    <label class="check"><input id="filmic" type="checkbox" checked> Filmic highlights</label>
 
     <!-- [DETAIL NOISE] noise below the heightmap's resolution (CDLOD only) -->
     <h2>Detail noise</h2>
@@ -261,6 +266,7 @@
       Atmosphere: 32 km world, Sun elevation 3°, toggle K; drop Visibility for haze.<br>
       Clouds: Height 1500 m and Cloud base 1000 m, fly up through them (E); toggle U.<br>
       Day/night: drag Time of day to 21:00 for dusk, 23:00 for moonlight and stars; Y stops the clock.<br>
+      Materials &amp; light: toggle I and J from a valley; Tint: Ambient occlusion shows the sky visibility.<br>
       Landscape: Toy model vs Alpine; Terrain type fBm vs Ridged; toggle Thermal erosion and fly along a cliff foot.<br>
       Weather: X cycles presets; Rain, wait for puddles, fly low; Snow, watch the snow line come down.
     </div>
