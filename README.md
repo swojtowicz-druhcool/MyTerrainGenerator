@@ -138,6 +138,7 @@ line, on beaches, or under snow.
 |-------|--------------|
 | `src/vegetation.js` | **New.** `VEGETATION_GLSL` (forest density, species mix), the ground function shared with the terrain, the tree and grass vertex shaders, the shared plant fragment shader, the lathe tree mesh, `Vegetation.draw()` |
 | `src/renderer.js` | Trees and grass drawn after the terrain, before the water, using the terrain's bound textures; terrain shader: forest floor near, canopy colour far |
+| `src/camera.js` | The near plane follows the height above the ground (it was 6.5 m on a 32 km world, which cut the grass at your feet away) |
 | `src/main.js`, `index.html` | Vegetation section: Vegetation (V), Trees, Grass, Forest cover, Tree line, Tree distance; stats |
 
 Things to try:

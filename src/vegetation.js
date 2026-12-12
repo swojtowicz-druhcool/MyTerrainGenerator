@@ -226,7 +226,7 @@ void main() {
   float dr = (broadleaf ? BL_R[k1] - BL_R[k0] : CON_R[k1] - CON_R[k0]);
   vNormal = trunk ? vec3(dir.x, 0.0, dir.y) : normalize(vec3(dir.x * dy, -dr, dir.y * dy));
 
-  vec3 needles = vec3(0.055, 0.105, 0.06), leaves = vec3(0.08, 0.16, 0.05);
+  vec3 needles = vec3(0.08, 0.14, 0.07), leaves = vec3(0.08, 0.16, 0.05);
   vec3 colour = broadleaf ? leaves * vec3(0.85 + 0.4 * r2.y, 0.9 + 0.2 * r2.w, 1.0) : needles * (0.85 + 0.3 * r2.y);
   vColor = trunk ? vec3(0.17, 0.12, 0.08) : colour;
   vShade = trunk ? 0.35 : mix(0.45, 1.0, (y - 0.12) / 0.88);

@@ -1,4 +1,18 @@
 // A simple "fly" camera: drag to look, WASD to move, Q/E for down/up.
+//
+// =============================================================================
+// [VEGETATION] What changed in this file
+// BEFORE: the near plane was always far / 20000: 6.5 m in a 32 km world.
+//   Anything closer than that was cut away, which didn't matter for
+//   terrain seen from above, but hid the grass at your feet (and showed
+//   the sky through the ground when you stood low).
+// NOW: viewProjection() takes the camera's height above the ground, and
+//   the near plane is half of it (at least 0.5 m, at most the old value):
+//   close to the ground you can see close things. Depth precision far
+//   away gets worse, but from low down the far terrain is mostly hidden
+//   by nearer hills anyway, and the water pass leaves a gap that grows
+//   with distance (renderer.js) for exactly this reason.
+// =============================================================================
 
 import { lookAt, perspective, multiply } from './math.js';
 
@@ -76,7 +90,7 @@ export class FlyCamera {
     for (let i = 0; i < 3; i++) this.position[i] += move[i] * speed * dt;
   }
 
-  viewProjection(aspect) {
+  viewProjection(aspect, heightAboveGround = Infinity) { // [VEGETATION] heightAboveGround
     const f = this.forward();
     const p = this.position;
     const view = lookAt(p, [p[0] + f[0], p[1] + f[1], p[2] + f[2]], [0, 1, 0]);
@@ -88,7 +102,8 @@ export class FlyCamera {
     // that is too large makes distant hills flicker through each other
     // ("z-fighting").
     const far = this.worldSize * 4;
-    const near = far / 20000;
+    // [VEGETATION] was: const near = far / 20000;
+    const near = Math.min(far / 20000, Math.max(0.5, heightAboveGround * 0.5));
     const proj = perspective(this.fovY, aspect, near, far);
     return multiply(proj, view);
   }

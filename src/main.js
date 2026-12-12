@@ -15,7 +15,8 @@ import { Weather, WEATHER_SLIDERS } from './weather.js'; // [WEATHER]
 // =============================================================================
 // [VEGETATION] What changed in this file
 // BEFORE: no plants.
-// NOW: a Vegetation section (all instant, DRAW_ONLY): Vegetation on/off (V),
+// NOW: the camera's near plane follows its height above the ground (so
+//   the grass at your feet isn't cut away); and a Vegetation section (all instant, DRAW_ONLY): Vegetation on/off (V),
 //   Trees, Grass, Forest cover, Tree line, Tree distance, passed to
 //   renderer.render(). The stats show how many tree/grass instances the
 //   GPU looked at (most of them throw themselves away: no forest there).
@@ -606,7 +607,8 @@ function frame(now) {
   const c0 = performance.now();
   camera.update(dt);
   const aspect = renderer.resize();
-  const viewProj = camera.viewProjection(aspect);
+  // [VEGETATION] near plane from the height above the ground (see camera.js)
+  const viewProj = camera.viewProjection(aspect, Math.max(heightAboveGround(camera.position), 0));
 
   // [FRUSTUM CULLING] Freeze: remember the matrix once, keep using it.
   const freeze = $('freeze').checked;
