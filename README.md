@@ -92,6 +92,41 @@ Tagged **`[CAMERA STATS]`**. The stats show the camera as
 the clipboard. Paste it into the browser console to come back to exactly that
 view, which is handy for reporting a bug.
 
+## Tree overhaul (done)
+
+Every change is tagged **`[TREE OVERHAUL]`** (in `src/vegetation.js` and
+`src/renderer.js`).
+
+The old trees were one smooth turned shape lit with faceted normals: they
+read as green rocks. Still no textures or downloaded models, but:
+
+- **Broadleaf trees** are a trunk plus 5 round **clumps**, placed a little
+  differently on every tree, so outlines are lumpy and varied.
+- **Conifers** are a trunk plus 5 star-shaped **tiers** of drooping branch
+  tips, smaller towards the top.
+- **Soft lighting**: each crown is lit as one soft ball shaped by its
+  clumps, darker inside and underneath (but never black: light comes
+  through leaves).
+- **Leaves from noise**: a 3D noise pattern gives light and dark leaf
+  clusters, and where a clump turns edge-on, pixels are thrown away
+  (`discard`), so the outline breaks up and sky shows through. The tree
+  shadows use the same cut, so they are dappled. Looking towards the sun,
+  leaves glow a little.
+- **Per-tree colour**: lighter, darker, yellower or bluer.
+- **Placement once per tree**: a small pass writes where every tree stands
+  (ground height, size, species) into a texture, one texel per tree, and the
+  tree vertices just read it. Before, every vertex recomputed it; with about 3×
+  more vertices per tree that would have been too slow.
+
+| Where | What changed |
+|---|---|
+| `src/vegetation.js` | new tree mesh (clumps, tiers), `LEAF_GLSL`, placement pass `place()`, colours, lighting |
+| `src/renderer.js` | calls `vegetation.place()` before the tree shadow pass |
+
+Things to try: fly low through a broadleaf forest and look up at the
+crowns against the sky; look towards a low sun; compare conifers high up
+with broadleaf trees in the valleys.
+
 ## Tree shadows (done)
 
 Every change is tagged **`[TREE SHADOWS]`** (in `src/vegetation.js` and
@@ -1044,7 +1079,7 @@ Recommended order:
 17. ✅ **Vegetation**. Forests in patches below a tree line, as instanced trees
     placed and grounded on the GPU near the camera and a canopy colour far
     away; instanced grass tufts that bend in the wind. Trees cast shadows
-    through a sun-view depth map.
+    through a sun-view depth map; clumped crowns, tiered conifers, noise leaves.
 18. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.

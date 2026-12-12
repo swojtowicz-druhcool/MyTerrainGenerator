@@ -1,6 +1,15 @@
 // Everything that talks to WebGL lives here.
 //
 // =============================================================================
+// [TREE OVERHAUL] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: before the scene, only the tree shadow pass (when Shadows is on).
+// NOW: first vegetation.place() works out where every tree stands (one
+//   texel per tree), then the shadow pass; both trees and their shadows
+//   read that. The new tree shapes and leaf shading live in vegetation.js.
+// =============================================================================
+//
+// =============================================================================
 // [CHUNKS] + [FRUSTUM CULLING] What changed in this file
 // -----------------------------------------------------------------------------
 // BEFORE (brute force): one vertex buffer, one VAO, one index buffer, and
@@ -1846,14 +1855,17 @@ export class TerrainRenderer {
     // [TREE SHADOWS] The trees seen from the sun, into their shadow map.
     // Its own framebuffer, so before the scene; it needs the heightmap,
     // normal map and water map, which the terrain pass binds only later.
+    // [TREE OVERHAUL] First, where every tree stands (one texel per tree),
+    // used by the shadow pass and the trees themselves.
     this.vegetation.shadowMatrix = null;
     let treeShadows = false;
-    if (vegetation && shadows && vegState.trees) {
+    if (vegetation && vegState.trees) {
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.heightmap);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.normalMap);
       gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, this.waterMap);
       gl.activeTexture(gl.TEXTURE0);
-      treeShadows = this.vegetation.drawShadows(vegState);
+      this.vegetation.place(vegState);
+      if (shadows) treeShadows = this.vegetation.drawShadows(vegState);
     }
 
     if (cloudSettings.enabled) {

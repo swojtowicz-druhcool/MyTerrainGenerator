@@ -1,4 +1,34 @@
 // =============================================================================
+// [TREE OVERHAUL] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: one 8 x 8 "lathe" mesh for both species, lit with faceted normals:
+//   the crowns read as smooth turned lumps (rock, not leaves). And every
+//   vertex worked out where its tree stands (ground, density, water...).
+// NOW:
+//   - NEW SHAPES (buildTreeMesh, TREE_VERTEX_SHADER). Broadleaf: a trunk
+//     and 5 round CLUMPS (low-poly spheres) placed a bit randomly per
+//     tree, so every crown has a lumpy, different outline. Conifer: a
+//     trunk and 5 star-shaped TIERS of drooping branch tips, smaller
+//     upwards. One mesh holds both species' parts; a tree collapses the
+//     other species' parts.
+//   - SOFT LIGHTING: a clump's normal is blended with the direction from
+//     the crown's centre, so the crown is lit as ONE soft ball shaped by
+//     its clumps. Inside and under the crown is darker; undersides still
+//     get some light through the leaves.
+//   - LEAVES WITHOUT TEXTURES (LEAF_GLSL): a 3D noise pattern in the tree's
+//     own space makes light/dark leaf clusters, and RAGGED EDGES: where a
+//     clump turns edge-on to the viewer, fragments are thrown away where
+//     the pattern is low, so sky shows between clusters. The shadow pass
+//     does the same as seen from the sun (dappled shadows). Looking
+//     against the sun, light shines through the leaves.
+//   - Colour varies per tree (lighter/darker, some yellower or bluer).
+//   - PLACEMENT ONCE PER TREE (place(), PLACE_*_SHADER): a pass writes one
+//     texel per tree (x, ground, z, size) into a small texture; the tree
+//     vertices just read it. With ~3x more vertices per tree this is what
+//     keeps it fast (the shadow pass reuses the same texture).
+// =============================================================================
+//
+// =============================================================================
 // [TREE SHADOWS] What changed in this file
 // -----------------------------------------------------------------------------
 // BEFORE: trees were lit by the terrain's shadow map, which only knows the
@@ -121,6 +151,22 @@ float treeShadow(vec3 p, float bias) {
 }
 `;
 
+// [TREE OVERHAUL] A hash: 4 random numbers 0..1 per grid cell (on its own:
+// the tree vertex shader needs it without the ground functions).
+const CELL_RANDOM_GLSL = `
+const uint K1 = 0x8da6b343u, K2 = 0xd8163841u;
+vec4 cellRandom(ivec2 c, uint salt) {   // 4 random numbers 0..1 for a grid cell
+  uvec2 q = uvec2(c + 1048576);
+  uint h = q.x * K1 ^ q.y * K2 ^ salt;
+  vec4 r;
+  for (int i = 0; i < 4; i++) {
+    h ^= h >> 15; h *= 0x2c1b3c6du; h ^= h >> 12; h *= 0x297a2d39u; h ^= h >> 15;
+    r[i] = float(h) / 4294967295.0;
+  }
+  return r;
+}
+`;
+
 // ---- The ground, exactly as the terrain's vertex shader makes it ----------
 // (A copy of heightBetween + detailHeight from renderer.js: the trees must
 // use the same function, or they'd float or sink.)
@@ -182,25 +228,68 @@ bool inWater(vec2 t) {
   return level > base - 0.5;
 }
 
-const uint K1 = 0x8da6b343u, K2 = 0xd8163841u;
-vec4 cellRandom(ivec2 c, uint salt) {   // 4 random numbers 0..1 for a grid cell
-  uvec2 q = uvec2(c + 1048576);
-  uint h = q.x * K1 ^ q.y * K2 ^ salt;
-  vec4 r;
-  for (int i = 0; i < 4; i++) {
-    h ^= h >> 15; h *= 0x2c1b3c6du; h ^= h >> 12; h *= 0x297a2d39u; h ^= h >> 15;
-    r[i] = float(h) / 4294967295.0;
-  }
-  return r;
+${CELL_RANDOM_GLSL}
+`;
+
+// ---- [TREE OVERHAUL] Placement: once per tree per frame -------------------
+// BEFORE, every VERTEX of every tree worked out where its tree stands (ground
+// height with detail noise, forest density, the water test...): the same
+// answer ~100 times per tree, and once more in the shadow pass. Now a pass
+// draws one full-screen triangle into a grid x grid texture, one texel per
+// tree, and the fragment shader does that work ONCE:
+//   texel = (x, ground, z, size); size > 0 broadleaf, < 0 conifer, 0 no tree.
+// The tree vertices just read their texel (texelFetch). The texture is
+// RGBA32UI holding the bits of the floats (floatBitsToUint): unlike float
+// textures, integer ones can always be rendered to in WebGL2.
+const PLACE_VERTEX_SHADER = `#version 300 es
+void main() {  // one triangle that covers the whole target
+  vec2 p = vec2((gl_VertexID & 1) * 4 - 1, (gl_VertexID >> 1) * 4 - 1);
+  gl_Position = vec4(p, 0.0, 1.0);
+}
+`;
+const PLACE_FRAGMENT_SHADER = (DETAIL_GLSL) => `#version 300 es
+precision highp float;
+precision highp int;
+#define MAX_DETAIL_OCTAVES 8
+uniform vec3 uCameraPos;
+uniform int uGrid;
+uniform float uSpacing;
+${DETAIL_GLSL}
+${VEGETATION_GLSL}
+${GROUND_GLSL}
+out uvec4 outTree;
+
+void main() {
+  ivec2 idx = ivec2(gl_FragCoord.xy);
+  ivec2 cell = ivec2(floor(uCameraPos.xz / uSpacing)) - uGrid / 2 + idx;
+  vec4 r = cellRandom(cell, 17u);
+  vec4 r2 = cellRandom(cell, 91u);
+  vec2 xz = (vec2(cell) + 0.15 + 0.7 * r.xy) * uSpacing;
+  outTree = uvec4(0u);   // no tree (size 0.0 is all zero bits)
+
+  // Shrink to nothing near the edge of the tree distance (the terrain's
+  // canopy colour fades in over the same range).
+  float dist = length(xz - uCameraPos.xz);
+  float edge = 1.0 - smoothstep(0.75 * uTreeDistance, uTreeDistance, dist);
+  vec2 t = (xz + uHalfWorld) / uCellSize;
+  if (edge <= 0.0 || any(lessThan(t, vec2(0.0))) || any(greaterThan(t, vec2(float(uGridSize - 1))))) return;
+  float h01 = heightBetween(t) / uHeightScale;
+  float density = forestDensity(xz, h01, groundNormal(t).y);
+  if (r.z >= density || inWater(t)) return;
+  bool broadleaf = r2.x < broadleafShare(h01, xz);
+  // Tall in the middle of a forest, smaller at its edges and near the tree line.
+  float size = (broadleaf ? 10.0 + 9.0 * r.w : 13.0 + 15.0 * r.w) * (0.55 + 0.45 * smoothstep(0.0, 0.6, density)) * edge;
+  outTree = floatBitsToUint(vec4(xz.x, groundHeight(t, xz), xz.y, broadleaf ? size : -size));
 }
 `;
 
 // ---- Trees ------------------------------------------------------------------
-const TREE_VERTEX_SHADER = (DETAIL_GLSL) => `#version 300 es
+const TREE_VERTEX_SHADER = () => `#version 300 es
 precision highp float;
 precision highp int;
 #define MAX_DETAIL_OCTAVES 8
-layout(location = 0) in vec2 aVertex;   // (around: 0..7, ring: 0..7)
+layout(location = 0) in vec2 aPart;    // [TREE OVERHAUL] (kind, index), see below
+layout(location = 1) in vec3 aShape;   // [TREE OVERHAUL] a point on the part's unit shape
 
 uniform mat4 uViewProj;
 uniform vec3 uCameraPos;
@@ -210,15 +299,19 @@ uniform float uTime;
 uniform float uWind;         // m/s
 uniform mat4 uCullViewProj;  // [TREE SHADOWS] the CAMERA's, also in the shadow pass
 uniform vec2 uShadowReach;   // [TREE SHADOWS] shadow pass: where a tree's shadow ends (x, z offset); else 0
+uniform highp usampler2D uTrees; // [TREE OVERHAUL] the placement texture
 
-${DETAIL_GLSL}
-${VEGETATION_GLSL}
-${GROUND_GLSL}
+${CELL_RANDOM_GLSL}
 
 out vec3 vWorldPos;
 out vec3 vNormal;
 out vec3 vColor;
 out float vShade;            // 0 = bottom/inside of a crown .. 1 = top
+out vec3 vShapeNormal;       // [TREE OVERHAUL] the part's own normal (ragged edges)
+out vec3 vLocal;             // [TREE OVERHAUL] metres, in the tree (leaf pattern)
+out float vLeaf;             // [TREE OVERHAUL] 1 foliage, 0 trunk
+
+void collapse() { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); } // outside the clip volume: no triangle
 
 // Roughly on the camera's screen? (A sphere of ~25 m around p.)
 bool onScreen(vec3 p) {
@@ -226,72 +319,111 @@ bool onScreen(vec3 p) {
   return c.w > -25.0 && all(lessThanEqual(abs(c.xy), vec2(c.w * 1.1 + 50.0)));
 }
 
-// PROFILES: height (fraction of the tree's height) and radius (same units)
-// of each ring. Rings 0-1: the trunk. Ring 2: the bottom edge of the crown
-// (a little BELOW the trunk top: that band is the crown's underside).
-const float CON_Y[8] = float[8](-0.05, 0.14, 0.12, 0.42, 0.38, 0.68, 0.64, 1.0);
-const float CON_R[8] = float[8](0.025, 0.025, 0.21, 0.10, 0.17, 0.06, 0.11, 0.0);
-const float BL_Y[8]  = float[8](-0.05, 0.34, 0.28, 0.45, 0.62, 0.80, 0.93, 1.0);
-const float BL_R[8]  = float[8](0.035, 0.035, 0.22, 0.40, 0.44, 0.38, 0.24, 0.0);
+// [TREE OVERHAUL] The mesh holds the parts of BOTH species (see
+// buildTreeMesh): aPart = (kind, index), aShape = a point on a unit shape.
+//   kind 0: broadleaf trunk   aShape = (cos, 0 bottom / 1 top, sin)
+//   kind 1: broadleaf clump   aShape = a point on a unit sphere; index = which clump
+//   kind 2: conifer trunk     as kind 0
+//   kind 3: conifer tier      aShape = (cos, what, sin), index = which tier;
+//           what: 0 branch tip, 0.5 notch between tips, 1 apex, -1 centre underneath
+// Every tree uses the parts of its own species and collapses the others.
+// All sizes below are fractions of the tree's height.
+#define TIERS 5.0
 
-void collapse() { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); } // outside the clip volume: no triangle
+float rand1(float seed) { return fract(sin(seed * 12.9898 + 4.1) * 43758.5453); }
+
+// Where broadleaf clump i sits (xyz) and its radius (w), for this tree.
+vec4 clump(int i, float seed) {
+  if (i == 0) return vec4(0.0, 0.60, 0.0, 0.29);                       // the core
+  if (i == 4) return vec4(0.06 * (rand1(seed + 9.0) - 0.5), 0.80, 0.06 * (rand1(seed + 3.0) - 0.5), 0.19); // the top
+  float a = float(i) * 2.0944 + 0.7 * rand1(seed + float(i));          // three around the side
+  float out_ = 0.17 + 0.07 * rand1(seed + float(i) * 3.7);
+  return vec4(cos(a) * out_, 0.48 + 0.12 * rand1(seed + float(i) * 5.3), sin(a) * out_, 0.2 + 0.06 * rand1(seed + float(i) * 7.1));
+}
 
 void main() {
-  // Which cell: the grid is snapped to the world, centred on the camera.
-  ivec2 base = ivec2(floor(uCameraPos.xz / uSpacing)) - uGrid / 2;
-  ivec2 cell = base + ivec2(gl_InstanceID % uGrid, gl_InstanceID / uGrid);
-  vec4 r = cellRandom(cell, 17u);
-  vec4 r2 = cellRandom(cell, 91u);
-  vec2 xz = (vec2(cell) + 0.15 + 0.7 * r.xy) * uSpacing;
-
-  // Shrink to nothing near the edge of the tree distance (the terrain's
-  // canopy colour fades in over the same range).
-  float dist = length(xz - uCameraPos.xz);
-  float edge = 1.0 - smoothstep(0.75 * uTreeDistance, uTreeDistance, dist);
-  vec2 t = (xz + uHalfWorld) / uCellSize;
-  if (edge <= 0.0 || any(lessThan(t, vec2(0.0))) || any(greaterThan(t, vec2(float(uGridSize - 1))))) { collapse(); return; }
-
-  float ground = groundHeight(t, xz);
-  // Cheap test first: is the tree on screen at all? (A sphere of ~25 m.)
+  // [TREE OVERHAUL] Where this tree stands, worked out by the placement pass.
+  ivec2 idx = ivec2(gl_InstanceID % uGrid, gl_InstanceID / uGrid);
+  vec4 tree = uintBitsToFloat(texelFetch(uTrees, idx, 0));
+  int kind = int(aPart.x + 0.5), index = int(aPart.y + 0.5);
+  bool broadleaf = tree.w > 0.0;
+  // No tree here, or this vertex belongs to the other species' parts.
+  if (tree.w == 0.0 || broadleaf != (kind < 2)) { collapse(); return; }
+  vec2 xz = tree.xz;
+  float ground = tree.y, size = abs(tree.w);
+  // Is the tree on screen at all? (A sphere of ~25 m.)
   // [TREE SHADOWS] Always the camera's screen, also when drawing the view
   // from the sun: there, a tree counts if it OR the end of its shadow is
   // on screen (an off-screen tree can shadow what you see).
   bool visible = onScreen(vec3(xz.x, ground + 12.0, xz.y));
   if (!visible && uShadowReach != vec2(0.0)) visible = onScreen(vec3(xz.x + uShadowReach.x, ground, xz.y + uShadowReach.y));
   if (!visible) { collapse(); return; }
+  ivec2 cell = ivec2(floor(uCameraPos.xz / uSpacing)) - uGrid / 2 + idx;
+  vec4 r2 = cellRandom(cell, 91u);
+  float seed = r2.y * 97.0 + r2.w * 13.0;
 
-  float h01 = ground / uHeightScale;
-  float density = forestDensity(xz, h01, groundNormal(t).y);
-  if (r.z >= density || inWater(t)) { collapse(); return; }
+  vec3 local;      // position, in tree heights, before turning
+  vec3 n;          // the normal used for lighting
+  vec3 shapeN;     // the part's own normal (for the ragged edges)
+  float shade;     // 0 = deep inside the crown .. 1 = outside, on top
+  float leaf = 1.0;
+  vec3 crownCentre = broadleaf ? vec3(0.0, 0.62, 0.0) : vec3(0.0, 0.55, 0.0);
+  if (kind == 0 || kind == 2) {
+    // Trunk: a tapering 6-sided prism, up into the crown.
+    float top = kind == 0 ? 0.55 : 0.9;
+    float rad = mix(kind == 0 ? 0.03 : 0.022, 0.008, aShape.y);
+    local = vec3(aShape.x * rad, mix(-0.05, top, aShape.y), aShape.z * rad);
+    n = shapeN = vec3(aShape.x, 0.0, aShape.z);
+    shade = 0.35;
+    leaf = 0.0;
+  } else if (kind == 1) {
+    // Broadleaf: one of 5 round clumps, a little flattened.
+    vec4 c = clump(index, seed);
+    local = c.xyz + aShape * vec3(1.0, 0.8, 1.0) * c.w;
+    shapeN = normalize(aShape * vec3(1.0, 1.25, 1.0));
+    // Light the crown as ONE soft ball, a little shaped by the clumps:
+    // that's what reads as foliage (faceted normals read as rock).
+    n = normalize(mix(shapeN, normalize(local - crownCentre), 0.6));
+    // Inside and underneath the crown: less light gets there.
+    float out_ = smoothstep(0.1, 0.42, length((local - crownCentre) * vec3(1.0, 1.3, 1.0)));
+    shade = mix(0.35, 1.0, 0.55 * out_ + 0.45 * clamp((local.y - 0.3) / 0.6, 0.0, 1.0));
+  } else {
+    // Conifer: 5 star-shaped tiers of drooping branches, smaller upwards.
+    float k = float(index) / TIERS;
+    float yb = 0.16 + 0.72 * k;                           // the tier's lowest edge
+    float ya = index == int(TIERS) - 1 ? 1.0 : yb + 0.27; // its apex
+    float rb = (0.25 - 0.19 * k) * (0.9 + 0.2 * rand1(seed + float(index)));
+    vec2 dir = aShape.xz;
+    float what = aShape.y;
+    if (what > 0.9) local = vec3(0.0, ya, 0.0);
+    else if (what < -0.5) local = vec3(0.0, yb + 0.07, 0.0);
+    else if (what > 0.25) local = vec3(dir.x * rb * 0.62, yb + 0.035, dir.y * rb * 0.62);   // notch: in and up
+    else local = vec3(dir.x * rb, yb - 0.03, dir.y * rb);                                    // tip: droops
+    shapeN = what < -0.5 ? vec3(0.0, -1.0, 0.0) : normalize(vec3(dir.x * (ya - yb), rb, dir.y * (ya - yb)));
+    n = normalize(mix(shapeN, normalize(local - crownCentre + vec3(0.0, 0.2, 0.0)), 0.35));
+    float part = what < -0.5 ? 0.25 : what > 0.9 ? 0.95 : what > 0.25 ? 0.6 : 1.0;
+    shade = part * mix(0.55, 1.0, local.y);
+  }
 
-  bool broadleaf = r2.x < broadleafShare(h01, xz);
-  // Tall in the middle of a forest, smaller at its edges and near the tree line.
-  float size = (broadleaf ? 10.0 + 9.0 * r.w : 13.0 + 15.0 * r.w) * (0.55 + 0.45 * smoothstep(0.0, 0.6, density)) * edge;
+  // Turn the tree (random per tree), place it, sway the top in the wind.
+  float a = r2.z * 6.2831853;
+  mat2 turn = mat2(cos(a), sin(a), -sin(a), cos(a));
+  local.xz = turn * local.xz;
+  n.xz = turn * n.xz;
+  shapeN.xz = turn * shapeN.xz;
+  vec3 p = vec3(xz.x, ground, xz.y) + local * size;
+  p.xz += vec2(0.8, 0.6) * local.y * local.y * size * 0.004 * uWind * (1.0 + 0.5 * sin(uTime * 1.7 + r2.w * 30.0));
 
-  int around = int(aVertex.x), ring = int(aVertex.y);
-  float y = broadleaf ? BL_Y[ring] : CON_Y[ring];
-  float rad = broadleaf ? BL_R[ring] : CON_R[ring];
-  bool trunk = ring < 2;
-  // Wobble the crown's rings a little (random per vertex) so it's not a perfect lathe shape.
-  if (!trunk && ring < 7) rad *= 0.8 + 0.4 * fract(sin(float(around * 13 + ring * 7) + r2.y * 91.0) * 43758.5);
-  // Odd rings turned half a step: a zig-zag silhouette instead of straight facets.
-  float angle = (float(around) + 0.5 * float(ring & 1)) * 0.7853982 + r2.z * 6.2831853;
-  vec2 dir = vec2(cos(angle), sin(angle));
-  vec3 p = vec3(xz.x, ground, xz.y) + vec3(dir.x * rad, y, dir.y * rad) * size;
-  // Wind: the top sways (more for the flexible broadleaf crowns).
-  p.xz += vec2(0.8, 0.6) * y * y * size * 0.004 * uWind * (1.0 + 0.5 * sin(uTime * 1.7 + r2.w * 30.0));
-
-  // Normal from the profile: perpendicular to the line between the rings
-  // above and below (radius change dr over height change dy).
-  int k0 = max(ring - 1, 0), k1 = min(ring + 1, 7);
-  float dy = (broadleaf ? BL_Y[k1] - BL_Y[k0] : CON_Y[k1] - CON_Y[k0]);
-  float dr = (broadleaf ? BL_R[k1] - BL_R[k0] : CON_R[k1] - CON_R[k0]);
-  vNormal = trunk ? vec3(dir.x, 0.0, dir.y) : normalize(vec3(dir.x * dy, -dr, dir.y * dy));
-
-  vec3 needles = vec3(0.08, 0.14, 0.07), leaves = vec3(0.08, 0.16, 0.05);
-  vec3 colour = broadleaf ? leaves * vec3(0.85 + 0.4 * r2.y, 0.9 + 0.2 * r2.w, 1.0) : needles * (0.85 + 0.3 * r2.y);
-  vColor = trunk ? vec3(0.17, 0.12, 0.08) : colour;
-  vShade = trunk ? 0.35 : mix(0.45, 1.0, (y - 0.12) / 0.88);
+  vNormal = n;
+  vShapeNormal = shapeN;
+  vLocal = local * size + seed * 7.0;  // metres; the offset gives every tree its own leaf pattern
+  vLeaf = leaf;
+  vec3 needles = vec3(0.08, 0.15, 0.075), leaves = vec3(0.1, 0.18, 0.055);
+  // Per tree: lighter/darker, a few yellower (broadleaf) or bluer (conifer).
+  vec3 colour = broadleaf ? mix(leaves, vec3(0.16, 0.17, 0.05), r2.y * r2.y) * (0.8 + 0.4 * r2.w)
+                          : mix(needles, vec3(0.06, 0.11, 0.09), r2.y) * (0.85 + 0.3 * r2.w);
+  vColor = leaf > 0.5 ? colour : vec3(0.17, 0.12, 0.08);
+  vShade = shade;
   vWorldPos = p;
   gl_Position = uViewProj * vec4(p, 1.0);
 }
@@ -319,6 +451,9 @@ out vec3 vWorldPos;
 out vec3 vNormal;
 out vec3 vColor;
 out float vShade;
+out vec3 vShapeNormal; // [TREE OVERHAUL] unused by grass (vLeaf = 0)
+out vec3 vLocal;
+out float vLeaf;
 
 void collapse() { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); }
 
@@ -361,8 +496,47 @@ void main() {
   vec3 green = mix(vec3(0.11, 0.2, 0.06), vec3(0.22, 0.21, 0.1), dry);
   vColor = corner == 2 ? green * 1.5 : green;
   vShade = corner == 2 ? 1.0 : 0.6;
+  vShapeNormal = vNormal; vLocal = vec3(0.0); vLeaf = 0.0; // [TREE OVERHAUL]
   vWorldPos = p;
   gl_Position = uViewProj * vec4(p, 1.0);
+}
+`;
+
+
+// ---- [TREE OVERHAUL] Leaves without textures --------------------------------
+// The crowns are closed blobs; what makes them read as FOLIAGE:
+//  - a lumpy leaf pattern (3D noise in the tree's own space, in metres),
+//    used for light and dark clusters;
+//  - RAGGED EDGES: where a crown part turns away from the viewer (its edge
+//    on screen), fragments are thrown away (discard) where the pattern is
+//    low. The silhouette breaks into clusters with sky between them. The
+//    shadow pass does the same as seen from the sun: dappled shadows.
+//  Far away the clusters are smaller than a pixel and would flicker, so the
+//  effect fades out with distance.
+const LEAF_GLSL = `
+float hash3(vec3 p) {
+  p = fract(p * 0.3183099 + 0.1) * 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+float valueNoise3(vec3 x) {
+  vec3 i = floor(x), f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash3(i), hash3(i + vec3(1, 0, 0)), f.x),
+                 mix(hash3(i + vec3(0, 1, 0)), hash3(i + vec3(1, 1, 0)), f.x), f.y),
+             mix(mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), f.x),
+                 mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+// 0..1: leaf clusters (~0.5 m) with finer bumps.
+float leafPattern(vec3 local) {
+  return 0.65 * valueNoise3(local * 1.8) + 0.35 * valueNoise3(local * 5.0 + 3.7);
+}
+// Throw this fragment away? toViewer: unit vector to the eye (or the sun).
+bool leafCut(vec3 shapeNormal, vec3 toViewer, vec3 local, float dist) {
+  float near = 1.0 - smoothstep(120.0, 500.0, dist);
+  float edge = 1.0 - abs(dot(normalize(shapeNormal), toViewer)); // 0 facing .. 1 edge-on
+  float threshold = (edge * 1.25 - 0.3) * near;
+  if (threshold <= 0.0) return false;   // facing us, or far: skip the noise (it's the slow part)
+  return leafPattern(local) < threshold;
 }
 `;
 
@@ -387,10 +561,14 @@ uniform float uSnowCover;
 ${ATMOSPHERE_GLSL}
 ${CLOUD_GLSL}
 ${TREE_SHADOW_GLSL}
+${LEAF_GLSL}
 in vec3 vWorldPos;
 in vec3 vNormal;
 in vec3 vColor;
 in float vShade;
+in vec3 vShapeNormal; // [TREE OVERHAUL]
+in vec3 vLocal;
+in float vLeaf;
 out vec4 outColor;
 
 vec3 filmic(vec3 c) {
@@ -399,8 +577,17 @@ vec3 filmic(vec3 c) {
 }
 
 void main() {
+  vec3 toEye = normalize(uCameraPos - vWorldPos);
+  float pattern = 0.5;
+  float inside = 1.0;
+  if (vLeaf > 0.5) {  // [TREE OVERHAUL]
+    if (leafCut(vShapeNormal, toEye, vLocal, length(uCameraPos - vWorldPos))) discard;
+    pattern = leafPattern(vLocal);
+    // Seen through a gap: the inside of the crown, dark.
+    if (!gl_FrontFacing) inside = 0.6;
+  }
   vec3 n = normalize(vNormal);
-  if (!gl_FrontFacing) n = -n;
+  if (!gl_FrontFacing && vLeaf < 0.5) n = -n;
   vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
   // Sun: "wrap" lighting (light shines through foliage: the far side isn't
   // black), times the terrain's shadow map and the clouds' shadow.
@@ -408,9 +595,16 @@ void main() {
   if (uShadows) sunVisible = texture(uShadowMap, (texel * uShadowScale + 0.5) / vec2(textureSize(uShadowMap, 0))).r;
   sunVisible *= cloudShadow(vWorldPos, uSunDir);
   sunVisible *= treeShadow(vWorldPos, 2.5); // [TREE SHADOWS] other trees (and itself: the far side)
-  float diffuse = max(dot(n, uSunDir) * 0.6 + 0.4, 0.0) * sunVisible * vShade;
+  // [TREE OVERHAUL] Leaf clusters: bumps facing the light are brighter,
+  // the gaps between them darker.
+  float shade = vShade * inside * (vLeaf > 0.5 ? 0.6 + 0.8 * pattern : 1.0);
+  float diffuse = max(dot(n, uSunDir) * 0.6 + 0.4, 0.0) * sunVisible * shade;
+  // Light shining THROUGH leaves towards the eye (looking against the sun).
+  if (vLeaf > 0.5) diffuse += 0.35 * pow(max(dot(-toEye, uSunDir), 0.0), 4.0) * sunVisible * inside * pattern;
   float skyVisible = uUseAO ? texture(uAO, (texel * uAOScale + 0.5) / vec2(textureSize(uAO, 0))).r : 1.0;
-  float ambient = (0.5 + 0.5 * n.y) * skyVisible * vShade;
+  // (Foliage: light also comes through the leaves and bounces between
+  // them, so even the underside sees some sky.) [TREE OVERHAUL]
+  float ambient = max(0.5 + 0.5 * n.y, vLeaf > 0.5 ? 0.45 : 0.0) * skyVisible * shade;
 
   // Snow on the upward-facing parts.
   vec3 albedo = mix(vColor, vec3(0.85, 0.88, 0.92), uSnowCover * smoothstep(0.2, 0.7, n.y) * 0.85);
@@ -430,29 +624,84 @@ void main() {
 `;
 
 // ---- [TREE SHADOWS] Depth only: the depth buffer is all the shadow map needs.
+// [TREE OVERHAUL] ...cut like the leaves, but as seen from the sun.
 const DEPTH_FRAGMENT_SHADER = `#version 300 es
-precision mediump float;
+precision highp float;
+uniform vec3 uSunDir;
+uniform vec3 uCameraPos;
+${LEAF_GLSL}
+in vec3 vWorldPos;
+in vec3 vShapeNormal;
+in vec3 vLocal;
+in float vLeaf;
 out vec4 outColor;
-void main() { outColor = vec4(1.0); } // (no colour attachment: discarded)
+void main() {
+  if (vLeaf > 0.5 && leafCut(vShapeNormal, uSunDir, vLocal, length(uCameraPos - vWorldPos))) discard;
+  outColor = vec4(1.0); // (no colour attachment: thrown away)
+}
 `;
 export const TREE_SHADOW_SIZE = 2048;     // texels per side
 export const TREE_SHADOW_UNIT = 9;        // texture unit (0-8 are the terrain's)
+const TREE_PLACE_UNIT = 10;               // [TREE OVERHAUL] the placement texture
 const SHADOW_DEPTH = 8000;                // metres of depth range (tall terrain, low sun)
 
-// ---- The mesh: 8 rings x 8 vertices, 7 bands of quads between them ---------
+// ---- [TREE OVERHAUL] The mesh: both species' parts in one buffer --------
+// Per vertex: aPart (kind, index) and aShape (see the vertex shader).
 function buildTreeMesh() {
-  const AROUND = 8, RINGS = 8;
-  const verts = [];
-  for (let ring = 0; ring < RINGS; ring++) for (let a = 0; a < AROUND; a++) verts.push(a, ring);
-  const indices = [];
-  for (let ring = 0; ring < RINGS - 1; ring++) {
-    for (let a = 0; a < AROUND; a++) {
-      const i0 = ring * AROUND + a, i1 = ring * AROUND + (a + 1) % AROUND;
-      const j0 = i0 + AROUND, j1 = i1 + AROUND;
-      indices.push(i0, j0, i1, i1, j0, j1);
+  const part = [], shape = [], indices = [];
+  const vertex = (kind, index, x, y, z) => { part.push(kind, index); shape.push(x, y, z); return part.length / 2 - 1; };
+  // A trunk: 6 sides, 2 rings.
+  const trunk = (kind) => {
+    const first = part.length / 2;
+    for (let ring = 0; ring < 2; ring++)
+      for (let a = 0; a < 6; a++) vertex(kind, 0, Math.cos(a * Math.PI / 3), ring, Math.sin(a * Math.PI / 3));
+    for (let a = 0; a < 6; a++) {
+      const i0 = first + a, i1 = first + (a + 1) % 6;
+      indices.push(i0, i0 + 6, i1, i1, i0 + 6, i1 + 6);
+    }
+  };
+  trunk(0);
+  // 5 broadleaf clumps: low-poly spheres, 3 rings of 6 plus the poles.
+  for (let c = 0; c < 5; c++) {
+    const bottom = vertex(1, c, 0, -1, 0);
+    const ring0 = part.length / 2;
+    for (let ring = 0; ring < 3; ring++) {
+      const lat = (ring - 1) * Math.PI / 4;
+      for (let a = 0; a < 6; a++) {
+        const lon = (a + 0.5 * (ring & 1)) * Math.PI / 3; // odd rings turned half a step
+        vertex(1, c, Math.cos(lat) * Math.cos(lon), Math.sin(lat), Math.cos(lat) * Math.sin(lon));
+      }
+    }
+    const top = vertex(1, c, 0, 1, 0);
+    for (let a = 0; a < 6; a++) {
+      const b = (a + 1) % 6;
+      // (Counter-clockwise seen from outside: the front face is outside.)
+      indices.push(bottom, ring0 + a, ring0 + b);
+      indices.push(top, ring0 + 12 + b, ring0 + 12 + a);
+      for (let ring = 0; ring < 2; ring++) {
+        const lo = ring0 + ring * 6, hi = lo + 6;
+        // Odd/even rings are offset, so the quads are split along the zig-zag.
+        if (ring === 0) indices.push(lo + a, hi + a, lo + b, hi + a, hi + b, lo + b);
+        else indices.push(lo + a, hi + b, lo + b, hi + b, lo + a, hi + a);
+      }
     }
   }
-  return { verts: new Float32Array(verts), indices: new Uint16Array(indices) };
+  trunk(2);
+  // 5 conifer tiers: a star of 6 branch tips and 6 notches, an apex, and a
+  // centre underneath.
+  for (let t = 0; t < 5; t++) {
+    const ring0 = part.length / 2;
+    for (let k = 0; k < 12; k++) {
+      const a = k * Math.PI / 6;
+      vertex(3, t, Math.cos(a), k & 1 ? 0.5 : 0, Math.sin(a));
+    }
+    const apex = vertex(3, t, 0, 1, 0), under = vertex(3, t, 0, -1, 0);
+    for (let k = 0; k < 12; k++) {
+      const i0 = ring0 + k, i1 = ring0 + (k + 1) % 12;
+      indices.push(apex, i1, i0, under, i0, i1);
+    }
+  }
+  return { part: new Float32Array(part), shape: new Float32Array(shape), indices: new Uint16Array(indices) };
 }
 
 function compile(gl, type, source) {
@@ -471,7 +720,8 @@ const UNIFORMS = ['uViewProj', 'uCameraPos', 'uGrid', 'uSpacing', 'uTime', 'uWin
   'uSunDir', 'uShadows', 'uShadowMap', 'uShadowScale', 'uUseAO', 'uAO', 'uAOScale',
   'uFogColor', 'uFogDensity', 'uDaylight', 'uFilmic', 'uSnowCover',
   'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky', 'uOvercast', 'uFlash',
-  'uTreeShadows', 'uTreeShadowMap', 'uTreeShadowMatrix', 'uTreeShadowDepth', 'uCullViewProj', 'uShadowReach']; // [TREE SHADOWS]
+  'uTreeShadows', 'uTreeShadowMap', 'uTreeShadowMatrix', 'uTreeShadowDepth', 'uCullViewProj', 'uShadowReach', // [TREE SHADOWS]
+  'uTrees']; // [TREE OVERHAUL]
 
 export const TREE_SPACING = 12;   // metres per cell
 export const GRASS_SPACING = 0.5;
@@ -490,10 +740,15 @@ export class Vegetation {
       for (const name of [...UNIFORMS, ...CLOUD_UNIFORMS]) u[name] = gl.getUniformLocation(p, name);
       return { p, u };
     };
-    this.tree = make(TREE_VERTEX_SHADER(DETAIL_GLSL));
+    this.tree = make(TREE_VERTEX_SHADER());
     this.grass = make(GRASS_VERTEX_SHADER(DETAIL_GLSL));
     // [TREE SHADOWS] The same trees, depth only, for the view from the sun.
-    this.treeDepth = make(TREE_VERTEX_SHADER(DETAIL_GLSL), DEPTH_FRAGMENT_SHADER);
+    this.treeDepth = make(TREE_VERTEX_SHADER(), DEPTH_FRAGMENT_SHADER);
+    // [TREE OVERHAUL] Where every tree stands: one texel per tree (place()).
+    this.placer = make(PLACE_VERTEX_SHADER, PLACE_FRAGMENT_SHADER(DETAIL_GLSL));
+    this.placeTexture = null;
+    this.placeGrid = 0;
+    this.placeFb = gl.createFramebuffer();
     // A depth texture (no colour) to render into, read with comparison:
     // texture(sampler2DShadow, (x, y, depth)) = 1 if depth <= stored, else 0,
     // and LINEAR filtering blends 4 such answers (free soft edges).
@@ -519,11 +774,13 @@ export class Vegetation {
     this.treeIndexCount = mesh.indices.length;
     this.treeVao = gl.createVertexArray();
     gl.bindVertexArray(this.treeVao);
-    const vb = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, vb);
-    gl.bufferData(gl.ARRAY_BUFFER, mesh.verts, gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    // [TREE OVERHAUL] two attributes: aPart, aShape
+    [[mesh.part, 2], [mesh.shape, 3]].forEach(([data, size], location) => {
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(location);
+      gl.vertexAttribPointer(location, size, gl.FLOAT, false, 0, 0);
+    });
     const ib = gl.createBuffer();
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
@@ -534,6 +791,43 @@ export class Vegetation {
 
   // s: everything the shaders need (see renderer.js). The textures are
   // already bound by the terrain pass, on the units given in s.units.
+  // [TREE OVERHAUL] Work out where every tree stands, once per frame (call
+  // before drawShadows() and draw(); the heightmap, normal map and water
+  // map must be bound on s.units).
+  place(s) {
+    const gl = this.gl;
+    if (!s.trees) return;
+    const grid = Math.ceil(2 * s.treeDistance / TREE_SPACING);
+    if (grid !== this.placeGrid) { // (re)make the texture when "Tree distance" changes
+      if (this.placeTexture) gl.deleteTexture(this.placeTexture);
+      this.placeTexture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, this.placeTexture);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32UI, grid, grid);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.placeFb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.placeTexture, 0);
+      this.placeGrid = grid;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.placeFb);
+    gl.viewport(0, 0, grid, grid);
+    const depthTest = gl.isEnabled(gl.DEPTH_TEST), blend = gl.isEnabled(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.useProgram(this.placer.p);
+    this.setCommon(this.placer, s);
+    gl.uniform1i(this.placer.u.uGrid, grid);
+    gl.uniform1f(this.placer.u.uSpacing, TREE_SPACING);
+    gl.bindVertexArray(this.grassVao); // (no attributes)
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+    if (depthTest) gl.enable(gl.DEPTH_TEST);
+    if (blend) gl.enable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+  }
+
   // [TREE SHADOWS] Render the trees' depth as seen from the sun (call
   // before the scene: it uses its own framebuffer). s as for draw(), plus
   // the textures bound on s.units. Returns false if there's no sun to cast them.
@@ -648,6 +942,12 @@ export class Vegetation {
       s.setAtmosphere(u);
       s.setClouds(u);
       this.setShadowUniforms(u); // [TREE SHADOWS]
+      if (u.uTrees && this.placeTexture) { // [TREE OVERHAUL]
+        gl.activeTexture(gl.TEXTURE0 + TREE_PLACE_UNIT);
+        gl.bindTexture(gl.TEXTURE_2D, this.placeTexture);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.uniform1i(u.uTrees, TREE_PLACE_UNIT);
+      }
     }
   }
 
@@ -666,8 +966,9 @@ export class Vegetation {
       gl.bindVertexArray(this.treeVao);
       // ======================================================
       //  EVERY tree in view: one draw call. grid x grid copies
-      //  of the 112-triangle tree; most of them discard
-      //  themselves in the vertex shader (no forest there).
+      //  of the mesh (both species' parts); most of them
+      //  discard themselves in the vertex shader (no forest
+      //  there, or the other species' parts).
       // ======================================================
       gl.drawElementsInstanced(gl.TRIANGLES, this.treeIndexCount, gl.UNSIGNED_SHORT, 0, grid * grid);
       this.stats.treeInstances = grid * grid;
