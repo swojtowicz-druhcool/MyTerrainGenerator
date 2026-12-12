@@ -181,6 +181,39 @@ function priorityFlood(h, W) {
   return { filled, receiver, order };
 }
 
+// [SHORE FIX 2] Spread water levels from the wet cells out over the dry
+// ones, in rings: first every cell next to water, then every cell next to
+// those, and so on. A cell reached in the same ring from several cells
+// takes the LOWEST of their levels that canTake(cell, level) accepts; if it
+// accepts none, the cell gets `refused` and the spread stops there.
+// level: wet cells hold their level, all others `unset`.
+function spreadLevels(level, wet, W, unset, canTake, refused) {
+  const cells = W * W;
+  const best = new Float32Array(cells).fill(Infinity);
+  const reached = new Uint8Array(cells);
+  let ring = [];
+  for (let i = 0; i < cells; i++) if (wet[i]) ring.push(i);
+  while (ring.length) {
+    const next = [];
+    for (const c of ring) {
+      const cx = c % W, cz = (c / W) | 0, l = level[c];
+      for (const [dx, dz] of NEIGHBOURS) {
+        const nx = cx + dx, nz = cz + dz;
+        if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
+        const n = nz * W + nx;
+        if (level[n] !== unset) continue;                  // already set
+        if (!reached[n]) { reached[n] = 1; next.push(n); }
+        if (l < best[n] && canTake(n, l)) best[n] = l;
+      }
+    }
+    ring = [];
+    for (const n of next) {
+      if (best[n] < Infinity) { level[n] = best[n]; ring.push(n); }
+      else level[n] = refused;
+    }
+  }
+}
+
 // heightfield: {size, heights 0..1}. Returns
 //   heights  the heightfield with river channels carved (new array)
 //   water    {size, surface (Float32Array, 0..1 units)} for the renderer
@@ -325,46 +358,39 @@ export function buildWater(heightfield, options = {}) {
     }
   }
   const wet = new Uint8Array(cells);
-  const queue = new Int32Array(cells);
-  let head = 0, tail = 0;
-  for (let i = 0; i < cells; i++) if (surface[i] !== DRY) { wet[i] = 1; queue[tail++] = i; }
-  // [SHORE FIX] removed: const MARGIN = 0.001 (see below)
-  while (head < tail) {
-    const c = queue[head++];
-    const cx = c % W, cz = (c / W) | 0;
-    for (const [dx, dz] of NEIGHBOURS) {
-      const nx = cx + dx, nz = cz + dz;
-      if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
-      const n = nz * W + nx;
-      if (surface[n] !== DRY) continue;                    // already set
-      // [SHORE FIX] BEFORE: lowestGround[n] > surface[c] + MARGIN. The lowest
-      // ground within ~1.5 cells of a shore cell is the lake BED, so every
-      // cell along a shore failed this and got a value far below the ground:
-      // the renderer then blended the water 50+ m down across that cell, a
-      // steep ramp of water all along the shore. NOW the cell's own ground
-      // decides; the water shader hides levels below the heightmap ground.
-      if (cellGround[n] > surface[c]) {
-        surface[n] = surface[c];                           // same level, hidden under ground
-        queue[tail++] = n;
-      } else {
-        surface[n] = LOW;                                  // lower ground: below-ground later
-      }
-    }
-  }
+  for (let i = 0; i < cells; i++) if (surface[i] !== DRY) wet[i] = 1;
+  // [SHORE FIX 2] BEFORE: a plain breadth-first spread, where a dry cell
+  // took the level of whichever water reached it FIRST (queue order). By a
+  // lake that a river flows into, the shore cells next to both often got
+  // the RIVER's level, metres above the lake; their ground is lower than
+  // that, so they became LOW (50 m below the ground). The lake then sloped
+  // down into them: straight, cut-off shorelines along cell edges.
+  // NOW the spread goes in rings (all cells one step out, then two...) and
+  // a cell reached by several waters in the same ring takes the LOWEST
+  // level it can hide. Only if it can hide none is it LOW.
+  spreadLevels(surface, wet, W, DRY, (n, level) => cellGround[n] > level, LOW);
   // [SHORE FIX] A cell that got a lake's level only to hide it (not real
   // water) but borders LOWER ground: the renderer blends between the two,
   // so the hidden level would slope down across that cell and stick out
   // above the low ground (or the sea). Such cells go below the ground too:
   // the slope then lies between two cells that are both under the land.
+  // [SHORE FIX 2] ...except cells right on a shore (next to real water):
+  // there the shore must stay flat, or the water slopes down into the bank
+  // and is cut off along a straight line. The slope into the low cell drops
+  // far faster than any ground, so it stays hidden (and the water shader
+  // only draws water above the heightmap ground anyway).
   const hiddenNextToLow = [];
   for (let i = 0; i < cells; i++) {
     if (wet[i] || surface[i] === DRY || surface[i] === LOW) continue;
     const x = i % W, z = (i / W) | 0;
+    let low = false, shore = false;
     for (const [dx, dz] of NEIGHBOURS) {
       const nx = x + dx, nz = z + dz;
       if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
-      if (surface[nz * W + nx] === LOW) { hiddenNextToLow.push(i); break; }
+      if (surface[nz * W + nx] === LOW) low = true;
+      if (wet[nz * W + nx]) shore = true;
     }
+    if (low && !shore) hiddenNextToLow.push(i);
   }
   for (const i of hiddenNextToLow) surface[i] = LOW;
   for (let i = 0; i < cells; i++) {
@@ -379,21 +405,14 @@ export function buildWater(heightfield, options = {}) {
   // again, now over everything): flat around lakes, sloped only where real
   // water really goes downhill.
   const slopeSurface = new Float32Array(cells).fill(DRY);
-  head = 0; tail = 0;
-  for (let i = 0; i < cells; i++) if (wet[i]) { slopeSurface[i] = surface[i]; queue[tail++] = i; }
-  while (head < tail) {
-    const c = queue[head++];
-    const cx = c % W, cz = (c / W) | 0;
-    for (const [dx, dz] of NEIGHBOURS) {
-      const nx = cx + dx, nz = cz + dz;
-      if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
-      const n = nz * W + nx;
-      if (slopeSurface[n] !== DRY) continue;
-      slopeSurface[n] = slopeSurface[c];
-      queue[tail++] = n;
-    }
-  }
-  if (tail === 0) slopeSurface.fill(0);                // no water at all
+  let anyWet = false;
+  for (let i = 0; i < cells; i++) if (wet[i]) { slopeSurface[i] = surface[i]; anyWet = true; }
+  // [SHORE FIX 2] In rings, lowest level first (see spreadLevels): next to
+  // a river's mouth, the lake shore gets the LAKE's level, not the river's.
+  // (Before, the river's level there tilted the lake's surface for a few
+  // hundred metres: the lake "flowed", in a streak of stretched waves.)
+  spreadLevels(slopeSurface, wet, W, DRY, () => true, DRY);
+  if (!anyWet) slopeSurface.fill(0);                // no water at all
 
   return {
     heights: out,

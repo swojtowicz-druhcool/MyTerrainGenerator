@@ -92,6 +92,27 @@ Tagged **`[CAMERA STATS]`**. The stats show the camera as
 the clipboard. Paste it into the browser console to come back to exactly that
 view, which is handy for reporting a bug.
 
+## Shorelines (fix)
+
+Tagged **`[SHORE FIX 2]`** (in `src/water.js`, `src/renderer.js`, `src/vegetation.js`).
+
+* **Dry cells by a lake took the wrong water's level.** `water.js` spreads
+  each water's level out under the dry land around it (so a lake stays flat
+  up to its shore). A dry cell took the level of whichever water reached it
+  *first*. Where a river runs into a lake, the shore cells often took the
+  river's level, metres above the lake, which they can't hide. So they were
+  set 50 m below the ground, and the lake sloped down into them. That cut
+  the shoreline off along straight cell edges, and it tilted the lake's
+  "slope" map, so the lake seemed to flow in a streak of stretched waves.
+  Now the spread goes in rings, and a cell reached by several waters in
+  the same ring takes the **lowest** level it can hide (`spreadLevels()`).
+* **Detail noise made puddles and islands.** The detail noise moves the
+  ground by up to tens of metres. On a flat shore it dug holes under the
+  water level all over the meadow, and raised bumps out of the shallows.
+  Now, with water on, the noise can't carry the ground across the water
+  level. It also fades out near the water, so banks meet the water
+  smoothly (`keepShore()`, used by the terrain, the water and the trees).
+
 ## Tree shadows (done)
 
 Every change is tagged **`[TREE SHADOWS]`** (in `src/vegetation.js` and
