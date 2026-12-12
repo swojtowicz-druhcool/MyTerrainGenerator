@@ -92,6 +92,29 @@ Tagged **`[CAMERA STATS]`**. The stats show the camera as
 the clipboard. Paste it into the browser console to come back to exactly that
 view, which is handy for reporting a bug.
 
+## Tree shadows (done)
+
+Every change is tagged **`[TREE SHADOWS]`** (in `src/vegetation.js` and
+`src/renderer.js`).
+
+The terrain shadow map (step 8) marches the heightmap, so it knows nothing
+about trees. Trees now get a classic **shadow map**: each frame the trees are
+drawn from the sun with an orthographic camera into a 2048² depth texture
+that covers the tree distance around the camera (snapped to texels so it does
+not shimmer). The terrain, the trees and the grass then look up that depth
+map (`sampler2DShadow`, 3×3 PCF) and darken where something nearer the sun
+was drawn. Only trees that are on screen, or whose shadow tip is on screen,
+are drawn into it. The shadow fades out at the edge of the map.
+
+| Where | What changed |
+|---|---|
+| `src/vegetation.js` | depth-only tree program, `drawShadows()`, `TREE_SHADOW_GLSL` (`treeShadow()`), culling by the camera |
+| `src/renderer.js` | shadow pass before the scene; terrain multiplies sunlight by `treeShadow()` |
+| `src/main.js` | stats line "tree shadow" |
+
+Things to try: turn **Shadows** off and on in a forest; set a low sun
+(evening) to see long tree shadows across meadows.
+
 ## Step 17 (done): vegetation
 
 Every change is tagged **`[VEGETATION]`**. The new file `src/vegetation.js`
@@ -1020,7 +1043,8 @@ Recommended order:
     ambient occlusion baked from the heightmap with bounce light; filmic highlights.
 17. ✅ **Vegetation**. Forests in patches below a tree line, as instanced trees
     placed and grounded on the GPU near the camera and a canopy colour far
-    away; instanced grass tufts that bend in the wind.
+    away; instanced grass tufts that bend in the wind. Trees cast shadows
+    through a sun-view depth map.
 18. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
