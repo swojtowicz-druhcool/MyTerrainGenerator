@@ -239,12 +239,14 @@
 // =============================================================================
 // [SHORE FIX] What changed in this file
 // -----------------------------------------------------------------------------
-// BEFORE: the water vertex shader always interpolated the water map
-//   between its 4 nearest cells. Where a lake's (hidden) level met a cell
-//   water.js had put far below the ground, that made a tilted sheet of
-//   water across one cell, visible above the sea next to coastal lakes.
-// NOW: in a cell that mixes the two kinds, it takes the nearest corner's
-//   level instead (see the water vertex shader).
+// BEFORE: the water vertex shader blended the water map's 4 nearest cells,
+//   then took the max with the sea level. Where a water level (a river, or
+//   a lake's level hidden under the land) met a cell water.js had put far
+//   below the ground (the sea floor, low land), that blend made a steep,
+//   tilted sheet of water across one cell, sticking up out of the sea.
+// NOW: the sea level is applied to each of the 4 values before blending
+//   (a river mouth slopes gently into the sea), and water.js no longer
+//   leaves a lake's hidden level right next to lower ground.
 // =============================================================================
 //
 // The life of a triangle in WebGL:
@@ -381,21 +383,12 @@ vec3 positionAt(vec2 t) {
   vec2 ra = texelFetch(uWaterMap, min(i, hi), 0).rg,               rb = texelFetch(uWaterMap, min(i + ivec2(1, 0), hi), 0).rg;
   vec2 rc = texelFetch(uWaterMap, min(i + ivec2(0, 1), hi), 0).rg, re = texelFetch(uWaterMap, min(i + ivec2(1, 1), hi), 0).rg;
   float a = ra.r, b = rb.r, c = rc.r, e = re.r;
-  float surface = mix(mix(a, b, f.x), mix(c, e, f.x), f.y);
-  // [SHORE FIX] A "filler" cell is one water.js put far below the ground
-  // (ground lower than the water next to it, but dry: e.g. the sea floor
-  // beyond a lake's land): its surface (R) is well below its nearest water
-  // level (G). Interpolating between a filler and a real (or spread, hidden)
-  // water level made a SLANTED SHEET across that cell, which stuck up out
-  // of the sea next to coastal lakes. In such a mixed cell: no blending,
-  // take the nearest corner's value. The high side then stays under the
-  // land that hides it, the low side under the sea or the ground.
-  bvec4 filler = lessThan(vec4(ra.r, rb.r, rc.r, re.r), vec4(ra.g, rb.g, rc.g, re.g) - 0.002);
-  if (any(filler) && !all(filler)) {
-    vec2 n = step(0.5, f);
-    surface = mix(mix(a, b, n.x), mix(c, e, n.x), n.y);
-  }
-  float level = max(surface, uSeaLevel) * uHeightScale;
+  // [SHORE FIX] The sea level is applied to each corner BEFORE blending
+  // (was: max(blend, sea) after). A river cell next to the sea floor (which
+  // water.js put far below the ground) blended into a steep sheet that cut
+  // up out of the sea; now the river slopes gently down to the sea level.
+  a = max(a, uSeaLevel); b = max(b, uSeaLevel); c = max(c, uSeaLevel); e = max(e, uSeaLevel);
+  float level = mix(mix(a, b, f.x), mix(c, e, f.x), f.y) * uHeightScale;
   p.y = max(level, ground - gap);
 #else
   p.y = heightBetween(t) + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);

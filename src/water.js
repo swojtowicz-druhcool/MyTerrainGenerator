@@ -1,4 +1,16 @@
 // =============================================================================
+// [SHORE FIX] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: a lake's level spread under the dry land around it (to keep the
+//   shore flat) right up to cells with LOWER ground, which got a value far
+//   below the ground. The renderer blends neighbouring cells, so the hidden
+//   level sloped down across that one cell and showed as a tilted sheet of
+//   water above the low ground or the sea.
+// NOW: (5) a hidden-level cell that borders lower ground goes below the
+//   ground too, so the slope lies under the land between two hidden cells.
+// =============================================================================
+//
+// =============================================================================
 // [WATER] This whole file is new: WHERE the water is (the CPU part).
 // How it looks is the water shader in renderer.js.
 // -----------------------------------------------------------------------------
@@ -326,6 +338,22 @@ export function buildWater(heightfield, options = {}) {
       }
     }
   }
+  // [SHORE FIX] A cell that got a lake's level only to hide it (not real
+  // water) but borders LOWER ground: the renderer blends between the two,
+  // so the hidden level would slope down across that cell and stick out
+  // above the low ground (or the sea). Such cells go below the ground too:
+  // the slope then lies between two cells that are both under the land.
+  const hiddenNextToLow = [];
+  for (let i = 0; i < cells; i++) {
+    if (wet[i] || surface[i] === DRY || surface[i] === LOW) continue;
+    const x = i % W, z = (i / W) | 0;
+    for (const [dx, dz] of NEIGHBOURS) {
+      const nx = x + dx, nz = z + dz;
+      if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
+      if (surface[nz * W + nx] === LOW) { hiddenNextToLow.push(i); break; }
+    }
+  }
+  for (const i of hiddenNextToLow) surface[i] = LOW;
   for (let i = 0; i < cells; i++) {
     if (surface[i] === DRY || surface[i] === LOW) surface[i] = lowestGround[i] - 0.02;
   }
