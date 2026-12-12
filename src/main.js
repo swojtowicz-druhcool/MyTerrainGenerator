@@ -3,7 +3,7 @@
 import { generateHeightfield } from './heightfield.js';
 import { buildChunkedTerrain } from './mesh.js'; // [CHUNKS] was buildTerrainMesh
 import { TerrainRenderer } from './renderer.js';
-import { FlyCamera } from './camera.js';
+import { FlyCamera, MIN_SPEED, MAX_SPEED } from './camera.js'; // [CAMERA SPEED] MIN/MAX
 import { buildSlopeMap } from './normalmap.js'; // [NORMAL MAP]
 import { buildMaterialTextures } from './materials.js'; // [TEXTURE SPLATTING]
 import { erodeHeightfield, thermalErosion } from './erosion.js'; // [EROSION] [LANDFORMS] thermalErosion
@@ -12,6 +12,15 @@ import { buildCloudNoise } from './clouds.js'; // [CLOUDS]
 import { celestial, anglesOf } from './daynight.js'; // [DAY/NIGHT]
 import { Weather, WEATHER_SLIDERS } from './weather.js'; // [WEATHER]
 
+// =============================================================================
+// [CAMERA SPEED] What changed in this file
+// BEFORE: the speed came from the world size (3.3 km/s on 32 km) times a
+//   wheel multiplier.
+// NOW: a Camera speed slider at the top of the panel, logarithmic from 10
+//   to 50,000 km/h (400 to start). The mouse wheel still works and moves
+//   the slider along.
+// =============================================================================
+//
 // =============================================================================
 // [CAMERA STATS] What changed in this file
 // BEFORE: the stats didn't say where the camera was.
@@ -198,6 +207,8 @@ function readParams() {
   params.materialRules = $('materialRules').checked;
   params.ao = $('ao').checked;
   params.filmic = $('filmic').checked;
+  // [CAMERA SPEED] The slider is logarithmic: 0..1000 -> 10 .. 50,000 km/h.
+  camera.speed = speedFromSlider(parseFloat($('cameraSpeed').value));
   // [VEGETATION]
   params.vegetation = $('vegetation').checked;
   params.trees = $('trees').checked;
@@ -258,11 +269,21 @@ function readParams() {
     input.nextElementSibling.textContent = input.value;
   }
   showClock(); // [DAY/NIGHT] hh:mm instead of hours
+  showSpeed(); // [CAMERA SPEED] km/h instead of 0..1000
 }
 
 // [DAY/NIGHT] The clock: hours as a float (the slider only has 0.05 h steps).
 let clockHours = parseFloat($('timeOfDay').value);
 $('timeOfDay').addEventListener('input', () => { clockHours = parseFloat($('timeOfDay').value); });
+// [CAMERA SPEED] Slider position (0..1000) <-> speed (m/s), logarithmic:
+// every step is the same PERCENTAGE change, from 10 to 50,000 km/h.
+function speedFromSlider(v) { return MIN_SPEED * (MAX_SPEED / MIN_SPEED) ** (v / 1000); }
+function sliderFromSpeed(s) { return 1000 * Math.log(s / MIN_SPEED) / Math.log(MAX_SPEED / MIN_SPEED); }
+function showSpeed() {
+  const kmh = camera.speed * 3.6;
+  $('cameraSpeed').nextElementSibling.textContent = kmh < 100 ? kmh.toFixed(0) : kmh < 10000 ? (Math.round(kmh / 10) * 10).toFixed(0) : (kmh / 1000).toFixed(0) + 'k';
+}
+
 function showClock() {
   const minutes = Math.floor(clockHours * 60) % 1440;
   $('timeOfDay').nextElementSibling.textContent =
@@ -454,6 +475,7 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'materialRules', 'ao', 'filmic',    // [MATERIALS+LIGHT]
                            'vegetation', 'trees', 'grass', 'forestCover', 'treeLine', 'treeDistance', // [VEGETATION]
                            'viewText', // [CAMERA STATS] (read-only text, never rebuilds)
+                           'cameraSpeed', // [CAMERA SPEED]
                            'detail', 'detailLevels', 'detailStrength', // [DETAIL NOISE]
                            'splat', 'texScale', 'triplanar', 'heightBlend', // [TEXTURE SPLATTING]
                            'shadows', 'sunElevation', 'sunAzimuth', 'shadowSoftness', // [SHADOWS]
@@ -614,6 +636,11 @@ function frame(now) {
   if (fpsTime >= 0.5) { fps = frames / fpsTime; frames = 0; fpsTime = 0; }
 
   const c0 = performance.now();
+  // [CAMERA SPEED] The wheel changed the speed: move the slider along.
+  if (Math.abs(speedFromSlider(parseFloat($('cameraSpeed').value)) / camera.speed - 1) > 0.01) {
+    $('cameraSpeed').value = sliderFromSpeed(camera.speed);
+    showSpeed();
+  }
   camera.update(dt);
   const aspect = renderer.resize();
   // [VEGETATION] near plane from the height above the ground (see camera.js)
@@ -747,7 +774,7 @@ function frame(now) {
     // console as terrain.view([...]) to come back to it.
     `camera     [${camera.position.map((v) => v.toFixed(1)).join(', ')}, ${camera.yaw.toFixed(3)}, ${camera.pitch.toFixed(3)}]\n` +
     `above gnd  ${heightAboveGround(camera.position).toFixed(1)} m\n` +
-    `speed      ${(camera.speed * camera.speedMultiplier * camera.keyFactor() * 3.6).toFixed(0)} km/h (wheel, Shift, Ctrl)\n` + // [SLOW KEY] keys
+    `speed      ${(camera.speed * camera.keyFactor() * 3.6).toFixed(0)} km/h (slider/wheel, Shift, Ctrl)\n` + // [SLOW KEY] keys [CAMERA SPEED] no multiplier
     `gpu frame  ${gpu}\n` +
     `cpu frame  ${cpuMs.toFixed(2)} ms\n` +
     // [CHUNKS] + [FRUSTUM CULLING] stats

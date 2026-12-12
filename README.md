@@ -15,7 +15,7 @@ python3 -m http.server 8000
 Then open http://localhost:8000. Any static host works too (GitHub Pages,
 Netlify, an artifact link…).
 
-Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faster (4×), **Ctrl** to go 25% slower, mouse wheel to change the base speed.
+Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faster (4×), **Ctrl** to go 25% slower, **Camera speed** slider (top of the panel, 10–50,000 km/h, 400 to start) or mouse wheel to change the base speed.
 
 ## How it works (read the files in this order)
 
