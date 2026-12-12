@@ -806,7 +806,7 @@ void main() {
     // Crowns and gaps: noise at ~tree size, faded out where smaller than a pixel.
     float crowns = gradientNoise(vWorldPos.xz / 9.0).x * (1.0 - smoothstep(2.0, 5.0, footprint));
     float variation = 0.8 + 0.3 * gradientNoise(vWorldPos.xz / 60.0).x + 0.35 * crowns;
-    vec3 canopy = mix(vec3(0.035, 0.075, 0.045), vec3(0.07, 0.14, 0.05), broadleafShare(h, vWorldPos.xz)) * variation;
+    vec3 canopy = mix(vec3(0.05, 0.095, 0.055), vec3(0.075, 0.145, 0.05), broadleafShare(h, vWorldPos.xz)) * variation;
     canopy = mix(canopy, vec3(0.6, 0.63, 0.66), 0.45 * uSnowCover);
     albedo = mix(albedo, albedo * vec3(0.5, 0.45, 0.38), forest * (1.0 - far) * 0.85); // forest floor
     albedo = mix(albedo, canopy, smoothstep(0.0, 0.5, forest) * far);                // canopy
