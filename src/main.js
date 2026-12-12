@@ -747,7 +747,7 @@ function frame(now) {
     // console as terrain.view([...]) to come back to it.
     `camera     [${camera.position.map((v) => v.toFixed(1)).join(', ')}, ${camera.yaw.toFixed(3)}, ${camera.pitch.toFixed(3)}]\n` +
     `above gnd  ${heightAboveGround(camera.position).toFixed(1)} m\n` +
-    `speed      ${(camera.speed * camera.speedMultiplier * 3.6).toFixed(0)} km/h (wheel)\n` +
+    `speed      ${(camera.speed * camera.speedMultiplier * camera.keyFactor() * 3.6).toFixed(0)} km/h (wheel, Shift, Ctrl)\n` + // [SLOW KEY] keys
     `gpu frame  ${gpu}\n` +
     `cpu frame  ${cpuMs.toFixed(2)} ms\n` +
     // [CHUNKS] + [FRUSTUM CULLING] stats

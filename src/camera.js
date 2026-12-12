@@ -1,6 +1,13 @@
 // A simple "fly" camera: drag to look, WASD to move, Q/E for down/up.
 //
 // =============================================================================
+// [SLOW KEY] What changed in this file
+// BEFORE: Shift = 4x faster, nothing slower except the mouse wheel.
+// NOW: holding Ctrl moves 25% slower (x0.75); with Shift too, 4 x 0.75 = 3x.
+//   Ctrl + a movement key no longer triggers the browser's shortcut.
+// =============================================================================
+//
+// =============================================================================
 // [VEGETATION] What changed in this file
 // BEFORE: the near plane was always far / 20000: 6.5 m in a 32 km world.
 //   Anything closer than that was cut away, which didn't matter for
@@ -15,6 +22,8 @@
 // =============================================================================
 
 import { lookAt, perspective, multiply } from './math.js';
+
+const MOVE_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE']); // [SLOW KEY]
 
 export class FlyCamera {
   constructor(canvas) {
@@ -32,6 +41,10 @@ export class FlyCamera {
     window.addEventListener('keydown', (e) => {
       if (e.target instanceof HTMLInputElement) return;
       this.keys.add(e.code);
+      // [SLOW KEY] Ctrl + a movement key would also be a browser shortcut
+      // (Ctrl+S save, Ctrl+D bookmark...): stop that. Ctrl+W (close tab)
+      // can't be stopped by a page in most browsers: careful with that one.
+      if (e.ctrlKey && MOVE_KEYS.has(e.code)) e.preventDefault();
     });
     window.addEventListener('keyup', (e) => this.keys.delete(e.code));
     window.addEventListener('blur', () => this.keys.clear());
@@ -68,6 +81,13 @@ export class FlyCamera {
     this.speed = worldSize * 0.1; // cross the world in ~10 s (at 1x)
   }
 
+  // [SLOW KEY] Shift: 4x faster; Ctrl: 25% slower (x0.75).
+  keyFactor() {
+    const shift = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const ctrl = this.keys.has('ControlLeft') || this.keys.has('ControlRight');
+    return (shift ? 4 : 1) * (ctrl ? 0.75 : 1);
+  }
+
   forward() {
     const cp = Math.cos(this.pitch);
     return [cp * Math.sin(this.yaw), Math.sin(this.pitch), -cp * Math.cos(this.yaw)];
@@ -76,7 +96,7 @@ export class FlyCamera {
   update(dt) {
     const f = this.forward();
     const right = [Math.cos(this.yaw), 0, Math.sin(this.yaw)];
-    let speed = this.speed * this.speedMultiplier * (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') ? 4 : 1);
+    let speed = this.speed * this.speedMultiplier * this.keyFactor(); // [SLOW KEY] was: * (Shift ? 4 : 1)
     const move = [0, 0, 0];
     const add = (v, s) => { move[0] += v[0] * s; move[1] += v[1] * s; move[2] += v[2] * s; };
 
