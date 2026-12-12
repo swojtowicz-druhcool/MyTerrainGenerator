@@ -247,6 +247,10 @@
 // NOW: the sea level is applied to each of the 4 values before blending
 //   (a river mouth slopes gently into the sea), and water.js no longer
 //   leaves a lake's hidden level right next to lower ground.
+//   And the main cause: water is drawn only where its level is above the
+//   HEIGHTMAP ground. The hidden levels (under dry land, 2.5 m below the
+//   heightmap) used to show through wherever the detail noise made the
+//   drawn ground lower than that.
 // =============================================================================
 //
 // The life of a triangle in WebGL:
@@ -373,7 +377,8 @@ vec3 positionAt(vec2 t) {
   // flat (their level is above the ground), and the depth test draws the
   // shorelines where the flat water meets the terrain.
   // The gap grows with distance: the depth buffer gets less precise far away.
-  float ground = heightBetween(t) + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
+  float base = heightBetween(t);  // [SHORE FIX] the heightmap alone, without detail noise
+  float ground = base + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
   float gap = 0.3 + d * 0.003;
   vec2 w = t * uWaterScale;
   int size = textureSize(uWaterMap, 0).x;
@@ -389,7 +394,17 @@ vec3 positionAt(vec2 t) {
   // up out of the sea; now the river slopes gently down to the sea level.
   a = max(a, uSeaLevel); b = max(b, uSeaLevel); c = max(c, uSeaLevel); e = max(e, uSeaLevel);
   float level = mix(mix(a, b, f.x), mix(c, e, f.x), f.y) * uHeightScale;
-  p.y = max(level, ground - gap);
+  // [SHORE FIX] BEFORE: p.y = max(level, ground - gap) everywhere.
+  // On dry land the water map holds a HIDDEN level (water.js spreads a
+  // lake's level under the land around it, at least 2.5 m below the
+  // heightmap, to keep the shore flat). But the ground we draw is the
+  // heightmap PLUS detail noise, which moves it by more than that: where
+  // the noise dipped, the hidden sheet showed through, and at its edge it
+  // sloped down to the sea like a wave climbing the shore.
+  // NOW: water only where its level is above the heightmap ground (minus
+  // a little). Hidden levels never are; real lakes, rivers and the sea
+  // always are (they're above their floor).
+  p.y = level > base - 0.5 ? max(level, ground - gap) : ground - gap;
 #else
   p.y = heightBetween(t) + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
 #endif

@@ -8,6 +8,11 @@
 //   water above the low ground or the sea.
 // NOW: (5) a hidden-level cell that borders lower ground goes below the
 //   ground too, so the slope lies under the land between two hidden cells.
+//   And the main cause: whether a dry cell gets the lake's level was
+//   decided by the LOWEST ground within ~1.5 cells, which for every shore
+//   cell is the lake bed: all shore cells got values far below the ground,
+//   and the water sloped steeply down across them. Now the cell's own
+//   ground decides (the water shader hides levels below the heightmap).
 // =============================================================================
 //
 // =============================================================================
@@ -304,9 +309,11 @@ export function buildWater(heightfield, options = {}) {
   const step = (size - 1) / (W - 1);
   const reach = Math.ceil(step) + 1;
   const lowestGround = new Float32Array(cells);
+  const cellGround = new Float32Array(cells); // [SHORE FIX] the ground AT the cell
   for (let z = 0; z < W; z++) {
     for (let x = 0; x < W; x++) {
       const gx = Math.round(x * step), gz = Math.round(z * step);
+      cellGround[z * W + x] = out[gz * size + gx];
       let lo = Infinity;
       for (let dz = -reach; dz <= reach; dz += Math.max(1, reach >> 1)) {
         for (let dx = -reach; dx <= reach; dx += Math.max(1, reach >> 1)) {
@@ -321,7 +328,7 @@ export function buildWater(heightfield, options = {}) {
   const queue = new Int32Array(cells);
   let head = 0, tail = 0;
   for (let i = 0; i < cells; i++) if (surface[i] !== DRY) { wet[i] = 1; queue[tail++] = i; }
-  const MARGIN = 0.001;  // spread only where the ground is clearly above the water
+  // [SHORE FIX] removed: const MARGIN = 0.001 (see below)
   while (head < tail) {
     const c = queue[head++];
     const cx = c % W, cz = (c / W) | 0;
@@ -330,7 +337,13 @@ export function buildWater(heightfield, options = {}) {
       if (nx < 0 || nz < 0 || nx >= W || nz >= W) continue;
       const n = nz * W + nx;
       if (surface[n] !== DRY) continue;                    // already set
-      if (lowestGround[n] > surface[c] + MARGIN) {
+      // [SHORE FIX] BEFORE: lowestGround[n] > surface[c] + MARGIN. The lowest
+      // ground within ~1.5 cells of a shore cell is the lake BED, so every
+      // cell along a shore failed this and got a value far below the ground:
+      // the renderer then blended the water 50+ m down across that cell, a
+      // steep ramp of water all along the shore. NOW the cell's own ground
+      // decides; the water shader hides levels below the heightmap ground.
+      if (cellGround[n] > surface[c]) {
         surface[n] = surface[c];                           // same level, hidden under ground
         queue[tail++] = n;
       } else {
