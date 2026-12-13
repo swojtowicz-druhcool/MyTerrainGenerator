@@ -1,4 +1,24 @@
 // =============================================================================
+// [LEAF FLICKER] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: the leaf detail (cut-out leaves on the cards, holes and fine
+//   shading on the crowns) was drawn at the same size at any distance.
+//   Further away a leaf was smaller than a pixel: from one frame to the
+//   next (camera or wind moving) it landed on a pixel or missed it, so the
+//   crowns sparkled. And cards took their tree shadow per pixel, from a
+//   card that faces the SUN in the shadow map but YOU on screen: a
+//   speckle that moved whenever the cards turned to follow the camera.
+// NOW:
+//   - The leaf functions get the size of a pixel (fwidth: how much a value
+//     changes from one pixel to the next) and drop detail that would be
+//     smaller than ~2-4 pixels: card leaves grow and merge into one soft
+//     cluster, crown holes and fine shading fade out. (Distance alone
+//     can't do this: the pixel size also depends on the screen.)
+//   - A card takes its tree shadow at its centre (vCardCentre), the same
+//     point in both passes.
+// =============================================================================
+//
+// =============================================================================
 // [LEAF CARDS] What changed in this file
 // -----------------------------------------------------------------------------
 // BEFORE: crowns were closed blobs; leaves were only a noise pattern on them
@@ -362,6 +382,7 @@ out vec3 vShapeNormal;       // [TREE OVERHAUL] the part's own normal (ragged ed
 out vec3 vLocal;             // [TREE OVERHAUL] metres, in the tree (leaf pattern)
 out float vLeaf;             // [TREE OVERHAUL] 1 foliage, 0 trunk; [LEAF CARDS] 2 leaf card, 3 needle card
 out vec3 vCard;              // [LEAF CARDS] (x, y on the card -1..1, its random seed)
+out vec3 vCardCentre;        // [LEAF FLICKER] a card's centre (world), where its shadow is looked up
 
 void collapse() { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); } // outside the clip volume: no triangle
 
@@ -510,6 +531,7 @@ void main() {
   n.xz = turn * n.xz;
   shapeN.xz = turn * shapeN.xz;
   vec3 p = vec3(xz.x, ground, xz.y) + local * size;
+  vCardCentre = p; // [LEAF FLICKER] (moved by the wind below, like the card)
   if (kind >= 4) {
     // [LEAF CARDS] The card faces the viewer (the eye, or the sun in the
     // shadow pass), so it's never seen edge-on, turned randomly in its plane.
@@ -520,7 +542,9 @@ void main() {
     vec2 c2 = mat2(cos(spin), sin(spin), -sin(spin), cos(spin)) * corner;
     p += (right * c2.x + up * c2.y) * size * cardScale;
   }
-  p.xz += vec2(0.8, 0.6) * local.y * local.y * size * 0.004 * uWind * (1.0 + 0.5 * sin(uTime * 1.7 + r2.w * 30.0));
+  vec2 sway = vec2(0.8, 0.6) * local.y * local.y * size * 0.004 * uWind * (1.0 + 0.5 * sin(uTime * 1.7 + r2.w * 30.0));
+  p.xz += sway;
+  vCardCentre.xz += sway;
 
   vNormal = n;
   vShapeNormal = shapeN;
@@ -564,6 +588,7 @@ out vec3 vShapeNormal; // [TREE OVERHAUL] unused by grass (vLeaf = 0)
 out vec3 vLocal;
 out float vLeaf;
 out vec3 vCard;        // [LEAF CARDS] unused by grass
+out vec3 vCardCentre;
 
 void collapse() { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); }
 
@@ -606,7 +631,7 @@ void main() {
   vec3 green = mix(vec3(0.11, 0.2, 0.06), vec3(0.22, 0.21, 0.1), dry);
   vColor = corner == 2 ? green * 1.5 : green;
   vShade = corner == 2 ? 1.0 : 0.6;
-  vShapeNormal = vNormal; vLocal = vec3(0.0); vLeaf = 0.0; vCard = vec3(0.0); // [TREE OVERHAUL] [LEAF CARDS]
+  vShapeNormal = vNormal; vLocal = vec3(0.0); vLeaf = 0.0; vCard = vec3(0.0); vCardCentre = p; // [TREE OVERHAUL] [LEAF CARDS]
   vWorldPos = p;
   gl_Position = uViewProj * vec4(p, 1.0);
 }
@@ -636,17 +661,28 @@ float valueNoise3(vec3 x) {
              mix(mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), f.x),
                  mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), f.x), f.y), f.z);
 }
-// 0..1: leaf clusters (~0.5 m) with finer bumps.
-float leafPattern(vec3 local) {
-  return 0.65 * valueNoise3(local * 1.8) + 0.35 * valueNoise3(local * 5.0 + 3.7);
+// [LEAF FLICKER] Detail smaller than a pixel can't be drawn: as anything
+// moves (camera, wind) it lands on a pixel one frame and misses it the
+// next, and flickers. So every pattern here takes the PIXEL'S SIZE (from
+// fwidth: how much a value changes to the next pixel) and fades out detail
+// that would be smaller than ~2-3 pixels. Bigger screens keep more detail.
+
+// 0..1: leaf clusters (~0.5 m) with finer bumps. mpp: metres per pixel.
+float leafPattern(vec3 local, float mpp) {
+  float coarse = 1.0 - smoothstep(0.12, 0.3, mpp), fine = 1.0 - smoothstep(0.04, 0.1, mpp);
+  return 0.5 + 0.65 * coarse * (valueNoise3(local * 1.8) - 0.5) + 0.35 * fine * (valueNoise3(local * 5.0 + 3.7) - 0.5);
 }
 // [LEAF CARDS] Is (uv) on a leaf of this card? Leaves are scattered on a
 // grid (one per cell, random spot and angle), fewer towards the card's
 // edge, so the card is a ragged cluster, not a square. needles: many
 // thin ones pointing outwards. bright: a random brightness per leaf.
-bool cardLeaf(vec2 uv, float seed, bool needles, out float bright) {
+// [LEAF FLICKER] cellsPerPixel: when a leaf would be under ~4 pixels, the
+// leaves grow until they merge into one soft cluster (no tiny gaps left).
+bool cardLeaf(vec2 uv, float seed, bool needles, float uvPerPixel, out float bright) {
+  bright = 1.0;
   if (dot(uv, uv) > 1.0) return false;
   float cells = needles ? 4.0 : 5.5;
+  float merge = smoothstep(0.12, 0.35, uvPerPixel * cells);
   vec2 g = uv * cells;
   vec2 base = floor(g);
   for (int j = -1; j <= 1; j++)
@@ -654,24 +690,26 @@ bool cardLeaf(vec2 uv, float seed, bool needles, out float bright) {
       vec2 c = base + vec2(i, j);
       float h1 = hash3(vec3(c, seed)), h2 = hash3(vec3(c + 17.0, seed + 3.0));
       vec2 centre = c + 0.5 + 0.5 * (vec2(h1, h2) - 0.5);
-      if (length(centre / cells) > 0.35 + 0.65 * h1) continue;   // thinner towards the edge
+      if (length(centre / cells) > 0.35 + 0.65 * h1 + 0.3 * merge) continue;   // thinner towards the edge
       float a = needles ? atan(centre.y, centre.x) + (h2 - 0.5) : h2 * 6.2831853;
       vec2 q = mat2(cos(a), -sin(a), sin(a), cos(a)) * (g - centre);
-      float len = needles ? 0.85 : 0.6, wid = needles ? 0.16 : 0.3;
+      float len = mix(needles ? 0.85 : 0.6, 1.0, merge), wid = mix(needles ? 0.16 : 0.3, 0.8, merge);
       // A leaf: an ellipse, pointed at both ends.
       float w = wid * (1.0 - 0.7 * abs(q.x) / len);
-      if (abs(q.x) < len && abs(q.y) < w) { bright = 0.6 + 0.8 * h1; return true; }
+      if (abs(q.x) < len && abs(q.y) < w) { bright = mix(0.6 + 0.8 * h1, 1.0, merge); return true; } // [LEAF FLICKER] merged: no blotches
     }
   return false;
 }
 
 // Throw this fragment away? toViewer: unit vector to the eye (or the sun).
-bool leafCut(vec3 shapeNormal, vec3 toViewer, vec3 local, float dist) {
-  float near = 1.0 - smoothstep(120.0, 500.0, dist);
+// [LEAF FLICKER] mpp: metres per pixel (was: the distance), so the holes fade
+// out when they'd be under ~3 pixels, however far that is on this screen.
+bool leafCut(vec3 shapeNormal, vec3 toViewer, vec3 local, float mpp) {
+  float near = 1.0 - smoothstep(0.1, 0.22, mpp);
   float edge = 1.0 - abs(dot(normalize(shapeNormal), toViewer)); // 0 facing .. 1 edge-on
   float threshold = (edge * 1.25 - 0.3) * near;
   if (threshold <= 0.0) return false;   // facing us, or far: skip the noise (it's the slow part)
-  return leafPattern(local) < threshold;
+  return leafPattern(local, mpp) < threshold;
 }
 `;
 
@@ -705,6 +743,7 @@ in vec3 vShapeNormal; // [TREE OVERHAUL]
 in vec3 vLocal;
 in float vLeaf;
 in vec3 vCard;   // [LEAF CARDS]
+in vec3 vCardCentre; // [LEAF FLICKER]
 out vec4 outColor;
 
 vec3 filmic(vec3 c) {
@@ -714,14 +753,18 @@ vec3 filmic(vec3 c) {
 
 void main() {
   vec3 toEye = normalize(uCameraPos - vWorldPos);
+  // [LEAF FLICKER] Pixel sizes, worked out before any discard (derivatives
+  // need all the neighbouring pixels to still be running).
+  float mpp = length(fwidth(vLocal));
+  float uvpp = length(fwidth(vCard.xy));
   float pattern = 0.5;
   float inside = 1.0;
   if (vLeaf > 1.5) {  // [LEAF CARDS] a card: only its leaves
-    if (!cardLeaf(vCard.xy, vCard.z, vLeaf > 2.5, pattern)) discard;
+    if (!cardLeaf(vCard.xy, vCard.z, vLeaf > 2.5, uvpp, pattern)) discard;
     pattern *= 0.5;
   } else if (vLeaf > 0.5) {  // [TREE OVERHAUL]
-    if (leafCut(vShapeNormal, toEye, vLocal, length(uCameraPos - vWorldPos))) discard;
-    pattern = leafPattern(vLocal);
+    if (leafCut(vShapeNormal, toEye, vLocal, mpp)) discard;
+    pattern = leafPattern(vLocal, mpp);
     // Seen through a gap: the inside of the crown, dark.
     if (!gl_FrontFacing) inside = 0.6;
   }
@@ -734,7 +777,11 @@ void main() {
   if (uShadows) sunVisible = texture(uShadowMap, (texel * uShadowScale + 0.5) / vec2(textureSize(uShadowMap, 0))).r;
   sunVisible *= cloudShadow(vWorldPos, uSunDir);
   // [LEAF CARDS] cards face the eye here but the sun in the shadow map, so they need more bias.
-  sunVisible *= treeShadow(vWorldPos, vLeaf > 1.5 ? 5.0 : 2.5); // [TREE SHADOWS] other trees (and itself: the far side)
+  // [LEAF FLICKER] A card takes the shadow at its CENTRE, which is the same
+  // point in the shadow map (where the card faces the sun) and here (where it
+  // faces you): its own pixels no longer shadow it in a speckle that moves
+  // as it turns to follow the camera.
+  sunVisible *= treeShadow(vLeaf > 1.5 ? vCardCentre : vWorldPos, vLeaf > 1.5 ? 3.0 : 2.5); // [TREE SHADOWS] other trees (and itself: the far side)
   // [TREE OVERHAUL] Leaf clusters: bumps facing the light are brighter,
   // the gaps between them darker.
   float shade = vShade * inside * (vLeaf > 0.5 ? 0.6 + 0.8 * pattern : 1.0);
@@ -775,11 +822,13 @@ in vec3 vShapeNormal;
 in vec3 vLocal;
 in float vLeaf;
 in vec3 vCard;   // [LEAF CARDS]
+in vec3 vCardCentre; // [LEAF FLICKER]
 out vec4 outColor;
 void main() {
   float bright;
-  if (vLeaf > 1.5 && !cardLeaf(vCard.xy, vCard.z, vLeaf > 2.5, bright)) discard;
-  if (vLeaf > 0.5 && vLeaf < 1.5 && leafCut(vShapeNormal, uSunDir, vLocal, length(uCameraPos - vWorldPos))) discard;
+  float mpp = length(fwidth(vLocal)), uvpp = length(fwidth(vCard.xy)); // [LEAF FLICKER] per shadow-map texel
+  if (vLeaf > 1.5 && !cardLeaf(vCard.xy, vCard.z, vLeaf > 2.5, uvpp, bright)) discard;
+  if (vLeaf > 0.5 && vLeaf < 1.5 && leafCut(vShapeNormal, uSunDir, vLocal, mpp)) discard;
   outColor = vec4(1.0); // (no colour attachment: thrown away)
 }
 `;

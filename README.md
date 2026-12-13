@@ -92,6 +92,19 @@ Tagged **`[CAMERA STATS]`**. The stats show the camera as
 the clipboard. Paste it into the browser console to come back to exactly that
 view, which is handy for reporting a bug.
 
+## Leaf flicker (fix)
+
+Tagged **`[LEAF FLICKER]`** (in `src/vegetation.js`).
+
+The crowns sparkled. Leaf detail (cut-out leaves on the cards, holes and fine
+shading on the crowns) was drawn at the same size at any distance, so further
+away a leaf was smaller than a pixel. From frame to frame, as the camera or the
+wind moved, it hit a pixel or missed it. Now the leaf functions know how big a
+pixel is (`fwidth`) and drop detail smaller than about 2–4 pixels: card leaves
+grow and merge into soft clusters, and crown holes and fine shading fade out.
+Cards also take their tree shadow at their centre, so the speckle they cast on
+themselves no longer moves as they turn to face the camera.
+
 ## Leaf cards (done)
 
 Every change is tagged **`[LEAF CARDS]`** (in `src/vegetation.js`, plus the
