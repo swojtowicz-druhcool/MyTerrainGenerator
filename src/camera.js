@@ -49,6 +49,7 @@ export class FlyCamera {
     // on the 32 km world), times a wheel multiplier.
     this.speed = 400 / 3.6;   // metres per second (400 km/h)
     this.keys = new Set();
+    this.enabled = true; // [PLAYER] off while the follow camera is in charge
 
     window.addEventListener('keydown', (e) => {
       if (e.target instanceof HTMLInputElement) return;
@@ -64,6 +65,7 @@ export class FlyCamera {
     // Pointer events cover mouse, pen and touch.
     let dragging = false, lastX = 0, lastY = 0;
     canvas.addEventListener('pointerdown', (e) => {
+      if (!this.enabled) return; // [PLAYER]
       dragging = true; lastX = e.clientX; lastY = e.clientY;
       canvas.setPointerCapture(e.pointerId);
     });
@@ -71,6 +73,7 @@ export class FlyCamera {
 
     // [WORLD SIZE] Mouse wheel: fly faster/slower (big worlds need it).
     canvas.addEventListener('wheel', (e) => {
+      if (!this.enabled) return; // [PLAYER]
       e.preventDefault();
       // [CAMERA SPEED] was: this.speedMultiplier *= ... (0.05x .. 50x)
       this.speed *= e.deltaY < 0 ? 1.25 : 0.8;
@@ -107,6 +110,7 @@ export class FlyCamera {
   }
 
   update(dt) {
+    if (!this.enabled) return; // [PLAYER]
     const f = this.forward();
     const right = [Math.cos(this.yaw), 0, Math.sin(this.yaw)];
     let speed = this.speed * this.keyFactor(); // [SLOW KEY] was: * (Shift ? 4 : 1) [CAMERA SPEED] no wheel multiplier
