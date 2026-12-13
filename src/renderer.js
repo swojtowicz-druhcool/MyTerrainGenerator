@@ -1674,7 +1674,8 @@ export class TerrainRenderer {
            weather = CALM, // [WEATHER] weather.js Weather.frame()
            materialRules = true, ao = true, filmic = true, // [MATERIALS+LIGHT]
            // [VEGETATION] trees/grass: instanced near the camera; vegetation: forests at all
-           vegetation = false, trees = true, grass = true, forestCover = 0.5, treeLine = 0.42, treeDistance = 1200 }) {
+           vegetation = false, trees = true, grass = true, forestCover = 0.5, treeLine = 0.42, treeDistance = 1200,
+           drawExtras = null }) { // [PLAYER] drawExtras(state, vegetation): the character, drawn with the scene
     const gl = this.gl;
     // [WEATHER] Atmosphere off: the fog greys with overcast and flashes.
     // BEFORE: const fog = [0.62, 0.74, 0.86];
@@ -1890,6 +1891,10 @@ export class TerrainRenderer {
       },
       setClouds: (u) => { if (this.clouds.noise) this.clouds.setUniforms(u, cloudSettings); },
     };
+    // [PLAYER] What the ground's shape depended on this frame, so ground.js
+    // can put the character's feet on exactly the ground that is drawn.
+    this.groundInfo = { detailAmplitude, detailOctaves, detailFade, lodCamera,
+                        keepShore: water && !!this.waterMap, seaLevel: water ? seaLevel : -1 };
     // [TREE SHADOWS] The trees seen from the sun, into their shadow map.
     // Its own framebuffer, so before the scene; it needs the heightmap,
     // normal map and water map, which the terrain pass binds only later.
@@ -2099,6 +2104,14 @@ export class TerrainRenderer {
       vegetationStats = this.vegetation.stats;
       drawCalls += (s.trees ? 2 : 0) + (s.grass ? 1 : 0); // [LEAF CARDS] trees + cards
       gl.bindVertexArray(this.gridVao);
+    }
+
+    // [PLAYER] The character: opaque, so before the water (it can wade in
+    // it). Same light, fog and shadow inputs as the trees (vegState).
+    if (drawExtras && drawMode !== 'wire') {
+      drawExtras(vegState, this.vegetation);
+      gl.bindVertexArray(this.gridVao);
+      gl.useProgram(this.program);
     }
 
     // =========================================================================

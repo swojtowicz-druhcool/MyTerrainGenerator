@@ -11,6 +11,23 @@ import { buildWater } from './water.js'; // [WATER]
 import { buildCloudNoise } from './clouds.js'; // [CLOUDS]
 import { celestial, anglesOf } from './daynight.js'; // [DAY/NIGHT]
 import { Weather, WEATHER_SLIDERS } from './weather.js'; // [WEATHER]
+import { Ground } from './ground.js';                   // [PLAYER]
+import { Player } from './player.js';                   // [PLAYER]
+import { FollowCamera } from './followcam.js';          // [PLAYER]
+import { CharacterRenderer } from './character.js';     // [PLAYER]
+
+// =============================================================================
+// [PLAYER] What changed in this file
+// BEFORE: one camera, the fly camera.
+// NOW: the start of an open-world RPG. PLAY mode (the default): a character
+//   on the ground (player.js) and an over-the-shoulder camera following it
+//   (followcam.js); the character is drawn by character.js. FLY mode: the
+//   old fly camera, to look around the world. P switches; switching to play
+//   drops the character at the spot under the fly camera.
+//   `camera` is now whichever camera is in charge; the fly camera is `fly`.
+//   A character model: assets/character.glb (loaded at startup if it's
+//   there), or drop a .glb file onto the page.
+// =============================================================================
 
 // =============================================================================
 // [CAMERA SPEED] What changed in this file
@@ -113,7 +130,15 @@ const statsEl = document.getElementById('stats');
 const statusEl = document.getElementById('status');
 
 const renderer = new TerrainRenderer(canvas);
-const camera = new FlyCamera(canvas);
+const fly = new FlyCamera(canvas); // [PLAYER] was: const camera
+// [PLAYER] The character, its ground, its camera.
+const ground = new Ground();
+const player = new Player(ground);
+const follow = new FollowCamera(canvas);
+const character = new CharacterRenderer(renderer.gl);
+let playMode = true;
+let camera = follow; // whichever camera is in charge
+fly.enabled = false; follow.enabled = true;
 
 // [GPU HEIGHTMAP] The heightmap is one texture, so the grid can't be bigger
 // than the GPU's largest texture. Grey out sizes it can't handle.
@@ -208,7 +233,7 @@ function readParams() {
   params.ao = $('ao').checked;
   params.filmic = $('filmic').checked;
   // [CAMERA SPEED] The slider is logarithmic: 0..1000 -> 10 .. 50,000 km/h.
-  camera.speed = speedFromSlider(parseFloat($('cameraSpeed').value));
+  fly.speed = speedFromSlider(parseFloat($('cameraSpeed').value)); // [PLAYER] was camera.speed
   // [VEGETATION]
   params.vegetation = $('vegetation').checked;
   params.trees = $('trees').checked;
@@ -280,7 +305,7 @@ $('timeOfDay').addEventListener('input', () => { clockHours = parseFloat($('time
 function speedFromSlider(v) { return MIN_SPEED * (MAX_SPEED / MIN_SPEED) ** (v / 1000); }
 function sliderFromSpeed(s) { return 1000 * Math.log(s / MIN_SPEED) / Math.log(MAX_SPEED / MIN_SPEED); }
 function showSpeed() {
-  const kmh = camera.speed * 3.6;
+  const kmh = fly.speed * 3.6; // [PLAYER] was camera.speed
   $('cameraSpeed').nextElementSibling.textContent = kmh < 100 ? kmh.toFixed(0) : kmh < 10000 ? (Math.round(kmh / 10) * 10).toFixed(0) : (kmh / 1000).toFixed(0) + 'k';
 }
 
@@ -424,7 +449,9 @@ async function regenerate() {
     renderer.gl.finish(); // wait for the GPU so the upload time is honest
     const t3 = performance.now();
 
-    camera.setWorldSize(params.worldSize); // [WORLD SIZE]
+    fly.setWorldSize(params.worldSize); // [WORLD SIZE] [PLAYER] was camera.
+    follow.setWorldSize(params.worldSize);
+    syncGround(); // [PLAYER]
     if (pendingViewpoint) { pendingViewpoint = false; goToViewpoint(); } // [LANDFORMS]
     totalTriangles = terrain.triangleCount;
 
@@ -570,10 +597,58 @@ function goToViewpoint() {
     }
   }
   if (!best) best = { x: 0, z: 0.3 * W, here: Math.max(ground(0, 0.3 * W), sea) };
-  camera.position = [best.x, best.here + Math.max(60, H * 0.08), best.z];
-  camera.yaw = 0;
-  camera.pitch = 0.02;
+  fly.position = [best.x, best.here + Math.max(60, H * 0.08), best.z]; // [PLAYER] was camera.
+  fly.yaw = 0;
+  fly.pitch = 0.02;
+  // [PLAYER] The character starts at the same spot, on the ground, facing north.
+  spawnPlayer(best.x, best.z, 0);
 }
+
+// [PLAYER] Keep the ground (ground.js) in step with the terrain and sliders.
+function syncGround() {
+  ground.set({ heightfield: cachedHeightfield, worldSize: params.worldSize, heightScale: params.heightScale,
+               water: params.water && waterResult ? waterResult.water : null, seaLevel: params.water ? params.seaLevel : -1 });
+}
+function spawnPlayer(x, z, heading) {
+  syncGround();
+  [x, z] = nearestDryLand(x, z);
+  player.spawn(x, z, renderer.groundInfo, heading);
+  follow.snap(player);
+}
+// [PLAYER] Don't start in a lake: search rings around (x, z), closest first,
+// for ground above the water and not too steep to stand on.
+function nearestDryLand(x, z) {
+  const info = renderer.groundInfo;
+  const ok = (px, pz) => {
+    const s = ground.sample(px, pz, info);
+    return s.ground > s.water + 0.3 && ground.normal(px, pz, info, 2)[1] > 0.85; // under ~32°
+  };
+  if (ok(x, z)) return [x, z];
+  for (let r = 10; r < params.worldSize / 4; r *= 1.15) {
+    const steps = Math.max(12, Math.ceil(2 * Math.PI * r / 10));
+    for (let i = 0; i < steps; i++) {
+      const a = 2 * Math.PI * i / steps, px = x + r * Math.cos(a), pz = z + r * Math.sin(a);
+      if (Math.abs(px) < params.worldSize / 2 && Math.abs(pz) < params.worldSize / 2 && ok(px, pz)) return [px, pz];
+    }
+  }
+  return [x, z]; // all water: swim
+}
+// [PLAYER] P: play (character + follow camera) <-> fly.
+function setPlayMode(on) {
+  playMode = on;
+  if (on) {
+    // Drop the character under the fly camera, facing where it looked.
+    spawnPlayer(fly.position[0], fly.position[2], fly.yaw);
+    camera = follow;
+  } else {
+    fly.position = [...follow.position];
+    fly.yaw = follow.yaw; fly.pitch = follow.pitch;
+    camera = fly;
+    if (document.pointerLockElement) document.exitPointerLock();
+  }
+  fly.enabled = !on; follow.enabled = on; player.enabled = on;
+}
+
 
 $('randomSeed').addEventListener('click', () => {
   $('seed').value = Math.floor(Math.random() * 100000);
@@ -596,6 +671,8 @@ window.addEventListener('keydown', (e) => {
                    KeyY: 'clock',                                                    // [DAY/NIGHT] Y
                    KeyI: 'materialRules', KeyJ: 'ao',                                // [MATERIALS+LIGHT] I, J
                    KeyV: 'vegetation' }[e.code];                                     // [VEGETATION] V
+  // [PLAYER] P: play / fly.
+  if (e.code === 'KeyP') setPlayMode(!playMode);
   // [WEATHER] X: next weather preset.
   if (e.code === 'KeyX') {
     const select = $('weatherPreset');
@@ -637,11 +714,21 @@ function frame(now) {
 
   const c0 = performance.now();
   // [CAMERA SPEED] The wheel changed the speed: move the slider along.
-  if (Math.abs(speedFromSlider(parseFloat($('cameraSpeed').value)) / camera.speed - 1) > 0.01) {
-    $('cameraSpeed').value = sliderFromSpeed(camera.speed);
+  if (Math.abs(speedFromSlider(parseFloat($('cameraSpeed').value)) / fly.speed - 1) > 0.01) { // [PLAYER] fly.
+    $('cameraSpeed').value = sliderFromSpeed(fly.speed);
     showSpeed();
   }
-  camera.update(dt);
+  // [PLAYER] Move the character, then the camera after it.
+  syncGround();
+  const groundAt = (x, z) => ground.sample(x, z, renderer.groundInfo).ground;
+  if (playMode) {
+    player.update(dt, follow.yaw, renderer.groundInfo);
+    follow.update(dt, player, groundAt);
+  } else {
+    fly.update(dt);
+  }
+  character.animate(dt, player);
+  const playerGround = groundAt(player.position[0], player.position[2]);
   const aspect = renderer.resize();
   // [VEGETATION] near plane from the height above the ground (see camera.js)
   const viewProj = camera.viewProjection(aspect, Math.max(heightAboveGround(camera.position), 0));
@@ -758,6 +845,8 @@ function frame(now) {
     forestCover: params.forestCover,
     treeLine: params.treeLine,
     treeDistance: params.treeDistance,
+    // [PLAYER] The character, drawn inside the scene (same light and fog).
+    drawExtras: cachedHeightfield ? (state, vegetation) => character.draw(state, vegetation, player, playerGround) : null,
   });
   if (r.aoRebuilt) aoRebuilds++; // [MATERIALS+LIGHT]
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
@@ -774,7 +863,11 @@ function frame(now) {
     // console as terrain.view([...]) to come back to it.
     `camera     [${camera.position.map((v) => v.toFixed(1)).join(', ')}, ${camera.yaw.toFixed(3)}, ${camera.pitch.toFixed(3)}]\n` +
     `above gnd  ${heightAboveGround(camera.position).toFixed(1)} m\n` +
-    `speed      ${(camera.speed * camera.keyFactor() * 3.6).toFixed(0)} km/h (slider/wheel, Shift, Ctrl)\n` + // [SLOW KEY] keys [CAMERA SPEED] no multiplier
+    (playMode // [PLAYER]
+      ? `mode       play (P: fly)  ${player.gait}, ${(player.speed * 3.6).toFixed(1)} km/h${player.wading > 0 ? `, ${(100 * player.wading).toFixed(0)}% in water` : ''}\n` +
+        `player     [${player.position.map((v) => v.toFixed(1)).join(', ')}]${character.model ? ' (model)' : ' (mannequin)'}\n`
+      : `mode       fly (P: play)\n` +
+        `speed      ${(fly.speed * fly.keyFactor() * 3.6).toFixed(0)} km/h (slider/wheel, Shift, Ctrl)\n`) + // [SLOW KEY] keys [CAMERA SPEED] no multiplier // [SLOW KEY] keys [CAMERA SPEED] no multiplier
     `gpu frame  ${gpu}\n` +
     `cpu frame  ${cpuMs.toFixed(2)} ms\n` +
     // [CHUNKS] + [FRUSTUM CULLING] stats
@@ -819,7 +912,32 @@ $('copyView').addEventListener('click', () => {
 
 // Handy for experiments in the browser console, e.g.
 //   terrain.camera.position = [0, 150, 0]
-window.terrain = { camera, renderer, params, heightAboveGround, weather, // [WEATHER] weather
+window.terrain = { get camera() { return camera; }, fly, renderer, params, heightAboveGround, weather, // [WEATHER] weather [PLAYER] camera = the one in charge
+  player, follow, character, ground, setPlayMode, // [PLAYER]
+  loadCharacter, // [PLAYER] terrain.loadCharacter('assets/hero.glb')
   // [CAMERA STATS] terrain.view([x, y, z, yaw, pitch]): jump to a view from the stats
-  view([x, y, z, yaw, pitch]) { camera.position = [x, y, z]; camera.yaw = yaw; camera.pitch = pitch; },
+  view([x, y, z, yaw, pitch]) { setPlayMode(false); fly.position = [x, y, z]; fly.yaw = yaw; fly.pitch = pitch; }, // [PLAYER] fly
 };
+
+// [PLAYER] The character model: assets/character.glb if it exists, or a .glb
+// dropped onto the page. Without one, the mannequin.
+async function loadCharacter(source, name = String(source)) {
+  try {
+    const info = await character.loadGLB(source);
+    statusEl.textContent = `Character: ${name}, ${info.triangles.toLocaleString()} triangles` +
+      (info.skinned ? `, rigged (rest pose; ${info.animations.length} animations not played yet)` : '');
+    console.log('[PLAYER] loaded', name, info);
+  } catch (err) {
+    console.warn('[PLAYER] could not load character', name, err);
+    statusEl.textContent = `Character ${name}: ${err.message}`;
+  }
+}
+fetch('assets/character.glb', { method: 'HEAD' })
+  .then((r) => { if (r.ok) loadCharacter('assets/character.glb'); })
+  .catch(() => {});
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  const file = [...(e.dataTransfer?.files || [])].find((f) => /\.glb$/i.test(f.name));
+  if (file) loadCharacter(await file.arrayBuffer(), file.name);
+});
