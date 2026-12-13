@@ -1,6 +1,15 @@
 // Everything that talks to WebGL lives here.
 //
 // =============================================================================
+// [TREE OVERHAUL] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: before the scene, only the tree shadow pass (when Shadows is on).
+// NOW: first vegetation.place() works out where every tree stands (one
+//   texel per tree), then the shadow pass; both trees and their shadows
+//   read that. The new tree shapes and leaf shading live in vegetation.js.
+// =============================================================================
+//
+// =============================================================================
 // [CHUNKS] + [FRUSTUM CULLING] What changed in this file
 // -----------------------------------------------------------------------------
 // BEFORE (brute force): one vertex buffer, one VAO, one index buffer, and
@@ -174,6 +183,33 @@
 // =============================================================================
 //
 // =============================================================================
+// [MATERIALS+LIGHT] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: materials came from height and slope only (sand in a band near
+//   the bottom of the height range, anywhere there was sediment, too), and
+//   every point got the same sky light, so valleys were as bright as
+//   hilltops and very bright things clipped to flat white.
+// NOW (all in the terrain fragment shader, "Realistic materials" toggles
+//   the material part, so you can compare):
+//   - MATERIALS from what the terrain DID and where it IS:
+//       beaches only a few metres above the nearest water (sea, lake or
+//       river: the water map's second channel); sediment = lush grass on
+//       flat valley floors, scree on slopes; rock from ~35 degrees; a
+//       scree band (28-38 degrees) above the grass line; ASPECT: snow comes
+//       lower on north-facing slopes, grass is drier on south-facing ones;
+//       large-scale colour variation of the grass (lush low and wet, dry and
+//       yellow-brown high up); rock STRATA (bands in height) and dark
+//       streaks where water runs down rock.
+//   - AMBIENT OCCLUSION (ao.js): the sky light is scaled by how much sky
+//     each point sees; the hidden part sees terrain instead, which adds a
+//     little BOUNCE light (sunlit ground reflecting).
+//   - FILMIC HIGHLIGHTS: colours above 0.7 are compressed smoothly
+//     towards 1 instead of being clipped (the "shoulder" of a film curve):
+//     sunlit snow keeps its shading.
+//   - Debug: Tint "Ambient occlusion" shows the sky visibility.
+// =============================================================================
+//
+// =============================================================================
 // [WEATHER] What changed in this file
 // -----------------------------------------------------------------------------
 // BEFORE: the ground was always dry, water waves only moved with the flow
@@ -194,6 +230,50 @@
 //     depth texture.
 // =============================================================================
 //
+// =============================================================================
+// [VEGETATION] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: the land was bare: grass and forest were only a green texture.
+// NOW:
+//   - After the terrain (before the water), one instanced draw of TREES
+//     and one of GRASS tufts (vegetation.js): each instance finds its own
+//     place, ground height and species in the vertex shader. They use the
+//     terrain's textures, on the units the terrain pass already bound
+//     (heightmap 0, normal map 1, shadow map 3, water map 5, AO 8).
+//   - TERRAIN shader: the same forestDensity() (VEGETATION_GLSL) paints the
+//     forests as a dark canopy colour where the instanced trees end (far
+//     away), and as darker, browner forest floor under the near trees.
+// =============================================================================
+//
+// =============================================================================
+// [TREE SHADOWS] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: only the terrain cast shadows (shadows.js, from the heightmap).
+// NOW: with Shadows and Trees on, before the scene: the trees are drawn
+//   from the sun into their own depth texture (vegetation.js
+//   drawShadows()). The terrain shader multiplies its sunlight by
+//   treeShadow() (TREE_SHADOW_GLSL) like it does by the cloud shadow; the
+//   trees and grass do the same. The tree/grass state object is built
+//   before the shadow pass now, and reused when drawing them.
+// =============================================================================
+//
+// =============================================================================
+// [SHORE FIX] What changed in this file
+// -----------------------------------------------------------------------------
+// BEFORE: the water vertex shader blended the water map's 4 nearest cells,
+//   then took the max with the sea level. Where a water level (a river, or
+//   a lake's level hidden under the land) met a cell water.js had put far
+//   below the ground (the sea floor, low land), that blend made a steep,
+//   tilted sheet of water across one cell, sticking up out of the sea.
+// NOW: the sea level is applied to each of the 4 values before blending
+//   (a river mouth slopes gently into the sea), and water.js no longer
+//   leaves a lake's hidden level right next to lower ground.
+//   And the main cause: water is drawn only where its level is above the
+//   HEIGHTMAP ground. The hidden levels (under dry land, 2.5 m below the
+//   heightmap) used to show through wherever the detail noise made the
+//   drawn ground lower than that.
+// =============================================================================
+//
 // The life of a triangle in WebGL:
 //   1. Put vertex data in a GPU buffer               (gl.bufferData)
 //   2. Describe its layout to the vertex shader      (gl.vertexAttribPointer)
@@ -212,6 +292,8 @@ import { Atmosphere, ATMOSPHERE_GLSL } from './atmosphere.js'; // [ATMOSPHERE]
 import { Clouds, CLOUD_GLSL, CLOUD_UNIFORMS } from './clouds.js'; // [CLOUDS]
 import { mainLight, anglesOf, sunFromAngles } from './daynight.js'; // [DAY/NIGHT]
 import { Precipitation, WEATHER_GLSL } from './weather.js'; // [WEATHER]
+import { TerrainAO } from './ao.js'; // [MATERIALS+LIGHT]
+import { Vegetation, VEGETATION_GLSL, TREE_SHADOW_GLSL } from './vegetation.js'; // [VEGETATION] [TREE SHADOWS] TREE_SHADOW_GLSL
 import { DETAIL_GLSL, DETAIL_WAVELENGTH, MAX_DETAIL_OCTAVES, EXTRA_NORMAL_OCTAVES, detailBound } from './detail.js'; // [DETAIL NOISE]
 
 // [GPU HEIGHTMAP] BEFORE, the whole vertex shader was:
@@ -255,6 +337,7 @@ uniform vec2 uDetailFade[${MAX_DETAIL_OCTAVES}];   // per octave: (start, end) L
 uniform highp sampler2D uWaterMap; // water surface (R), 0..1 units (water.js); [WATER FIX 2] now RG32F
 uniform float uWaterScale;         // water-map texels per heightmap texel
 uniform float uSeaLevel;           // 0..1 units
+uniform bool uKeepShore;           // [SHORE FIX 2] water on: detail noise can't cross the water level
 
 ${DETAIL_GLSL}
 
@@ -294,6 +377,50 @@ float detailHeight(vec2 t, float d) {
   return h * uDetailAmplitude;
 }
 
+// [SHORE FIX 2] The water level the water pass draws at texel position t
+// (metres): the water map, blended between its 4 nearest cells, each never
+// below the sea.
+float waterSurfaceAt(vec2 t) {
+  vec2 w = t * uWaterScale;
+  ivec2 hi = textureSize(uWaterMap, 0) - 1;
+  ivec2 i = ivec2(floor(w));
+  vec2 f = w - floor(w);
+  // [SHORE FIX] The sea level is applied to each corner BEFORE blending
+  // (was: max(blend, sea) after). A river cell next to the sea floor (which
+  // water.js put far below the ground) blended into a steep sheet that cut
+  // up out of the sea; now the river slopes gently down to the sea level.
+  float a = max(texelFetch(uWaterMap, min(i, hi), 0).r, uSeaLevel);
+  float b = max(texelFetch(uWaterMap, min(i + ivec2(1, 0), hi), 0).r, uSeaLevel);
+  float c = max(texelFetch(uWaterMap, min(i + ivec2(0, 1), hi), 0).r, uSeaLevel);
+  float e = max(texelFetch(uWaterMap, min(i + ivec2(1, 1), hi), 0).r, uSeaLevel);
+  return mix(mix(a, b, f.x), mix(c, e, f.x), f.y) * uHeightScale;
+}
+
+// How far the water surface stays under the terrain where there's no water
+// (see positionAt). It grows with distance: the depth buffer gets less
+// precise far away.
+float shoreGap(float d) { return 0.3 + d * 0.003; }
+
+// [SHORE FIX 2] The detail noise moves the ground by up to tens of metres
+// (Strength 0.5 at 32 km: 16 m for the first octave). On a flat shore the
+// heightmap is within a metre or two of the lake for hundreds of metres, so
+// the noise dug holes below the water level all over the meadow (puddles
+// of water speckled through the grass) and raised bumps out of the
+// shallows. Now the noise may not carry the ground ACROSS the water level:
+// where the heightmap is above the water, the ground stays above it (by up
+// to the gap, never more than the heightmap itself is); below, it stays
+// below. The shoreline is where the heightmap meets the water.
+// base: heightmap (metres), detail: the detail noise (metres), level: waterSurfaceAt.
+float keepShore(float base, float detail, float level, float gap) {
+  float above = base - level;
+  // Near the water (heightmap within a quarter of the noise's height of
+  // it) the noise fades out, so the bank meets the water smoothly; without
+  // this, the clamp below cut a noise bump next to the shore into a cliff.
+  float ground = base + detail * smoothstep(0.0, 0.25 * uDetailAmplitude + 0.01, abs(above));
+  float margin = min(gap, abs(above));
+  return above > 0.0 ? max(ground, level + margin) : min(ground, level - margin);
+}
+
 // Position of texel position t: grid coordinates -> metres, height from the
 // texture. [DETAIL NOISE] BEFORE: ivec2 g, height = heightAt(g).
 // NOW: any position, height = heightmap between texels + detail noise.
@@ -316,19 +443,28 @@ vec3 positionAt(vec2 t) {
   // flat (their level is above the ground), and the depth test draws the
   // shorelines where the flat water meets the terrain.
   // The gap grows with distance: the depth buffer gets less precise far away.
-  float ground = heightBetween(t) + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
-  float gap = 0.3 + d * 0.003;
-  vec2 w = t * uWaterScale;
-  int size = textureSize(uWaterMap, 0).x;
-  ivec2 i = ivec2(floor(w));
-  vec2 f = w - floor(w);
-  ivec2 hi = ivec2(size - 1);
-  float a = texelFetch(uWaterMap, min(i, hi), 0).r,               b = texelFetch(uWaterMap, min(i + ivec2(1, 0), hi), 0).r;
-  float c = texelFetch(uWaterMap, min(i + ivec2(0, 1), hi), 0).r, e = texelFetch(uWaterMap, min(i + ivec2(1, 1), hi), 0).r;
-  float level = max(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), uSeaLevel) * uHeightScale;
-  p.y = max(level, ground - gap);
+  float base = heightBetween(t);  // [SHORE FIX] the heightmap alone, without detail noise
+  float gap = shoreGap(d);
+  float level = waterSurfaceAt(t); // [SHORE FIX 2] moved into waterSurfaceAt()
+  // [SHORE FIX 2] The same ground as the terrain pass: kept on its side of the water.
+  float ground = keepShore(base, uDetailOctaves > 0 ? detailHeight(t, d) : 0.0, level, gap);
+  // [SHORE FIX] BEFORE: p.y = max(level, ground - gap) everywhere.
+  // On dry land the water map holds a HIDDEN level (water.js spreads a
+  // lake's level under the land around it, at least 2.5 m below the
+  // heightmap, to keep the shore flat). But the ground we draw is the
+  // heightmap PLUS detail noise, which moves it by more than that: where
+  // the noise dipped, the hidden sheet showed through, and at its edge it
+  // sloped down to the sea like a wave climbing the shore.
+  // NOW: water only where its level is above the heightmap ground (minus
+  // a little). Hidden levels never are; real lakes, rivers and the sea
+  // always are (they're above their floor).
+  p.y = level > base - 0.5 ? max(level, ground - gap) : ground - gap;
 #else
-  p.y = heightBetween(t) + (uDetailOctaves > 0 ? detailHeight(t, d) : 0.0);
+  float detail = uDetailOctaves > 0 ? detailHeight(t, d) : 0.0;
+  p.y = heightBetween(t) + detail;
+  // [SHORE FIX 2] With water on, the detail noise can't push the ground
+  // across the water level (see keepShore). The water pass does the same.
+  if (uKeepShore) p.y = keepShore(heightBetween(t), detail, waterSurfaceAt(t), shoreGap(d));
 #endif
   return p;
 }
@@ -432,6 +568,17 @@ uniform bool uUseErosionMap;
 uniform sampler2D uErosionMap;  // RG8: R = water flow, G = sediment (erosion.js)
 uniform float uErosionScale;    // erosion-map texels per heightmap texel
 uniform bool uShowErosion;      // debug view
+// [MATERIALS+LIGHT]
+uniform bool uMaterialRules;    // false = the old height/slope rules
+uniform bool uUseAO;
+uniform sampler2D uAO;          // R8: sky visibility (ao.js)
+uniform float uAOScale;         // AO texels per heightmap texel
+uniform bool uShowAO;           // debug view
+uniform bool uFilmic;           // soft highlights instead of clipping
+uniform float uSeaLevel;        // 0..1 of Height
+uniform highp sampler2D uWaterMap; // RG32F (water.js); G = nearest water's level on dry land
+uniform float uWaterScale;      // water texels per heightmap texel (0 = no water map)
+uniform highp sampler2D uHeightmap; // (the vertex shader's) to compare with the water surface
 uniform float uDaylight;        // [DAY/NIGHT] atmosphere off: 1 day .. small at night
 ${WEATHER_GLSL} // [WEATHER] wetness, snow cover, rain ripples
 // [ATMOSPHERE] uAtmosphere, uSkyLut, uSunColor, skyColor(), skyAmbient(),
@@ -441,6 +588,12 @@ ${ATMOSPHERE_GLSL}
 ${CLOUD_GLSL}
 
 ${DETAIL_GLSL}
+// [VEGETATION] forestDensity(), broadleafShare(): see vegetation.js.
+${VEGETATION_GLSL}
+// [TREE SHADOWS] treeShadow(): the trees' shadow map, see vegetation.js.
+${TREE_SHADOW_GLSL}
+uniform bool uVegetation;   // [VEGETATION] forests on the ground at all
+uniform bool uTreesDrawn;   // [VEGETATION] instanced trees near the camera (canopy colour only beyond)
 
 out vec4 outColor;
 
@@ -471,6 +624,47 @@ vec4 sampleMaterial(float layer, Proj top, Proj sideX, Proj sideZ, vec3 blend) {
   if (blend.y > 0.01) c += blend.y * sampleProj(top, layer);
   if (blend.z > 0.01) c += blend.z * sampleProj(sideZ, layer);
   return c;
+}
+
+// [MATERIALS+LIGHT] Metres above the nearest water: the sea, or the lake or
+// river the water map says is nearest (bilinear, by hand: float textures
+// can't be filtered everywhere).
+float heightAboveWater(vec3 p) {
+  float above = p.y - uSeaLevel * uHeightScale;
+  if (uWaterScale > 0.0) {
+    vec2 w = (p.xz + uHalfWorld) / uCellSize * uWaterScale;
+    ivec2 i = ivec2(floor(w));
+    vec2 f = w - floor(w);
+    ivec2 hi = ivec2(textureSize(uWaterMap, 0) - 1);
+    float a = texelFetch(uWaterMap, clamp(i, ivec2(0), hi), 0).g;
+    float b = texelFetch(uWaterMap, clamp(i + ivec2(1, 0), ivec2(0), hi), 0).g;
+    float c = texelFetch(uWaterMap, clamp(i + ivec2(0, 1), ivec2(0), hi), 0).g;
+    float d = texelFetch(uWaterMap, clamp(i + ivec2(1, 1), ivec2(0), hi), 0).g;
+    float lake = p.y - mix(mix(a, b, f.x), mix(c, d, f.x), f.y) * uHeightScale;
+    // That level is the NEAREST water's, however far away it is: a hillside
+    // 5 km from a lake, at the lake's height, would get a "beach" contour
+    // line. So also check there's real water close by: in a ring ~1.5
+    // water-map texels around, is the water surface (R) above the ground?
+    bool near = false;
+    float toHeightmap = 1.0 / uWaterScale;
+    for (int k = 0; k < 8; k++) {
+      float angle = float(k) * 0.785398;
+      vec2 s = w + 1.5 * vec2(cos(angle), sin(angle));
+      ivec2 si = clamp(ivec2(s + 0.5), ivec2(0), hi);
+      float water = texelFetch(uWaterMap, si, 0).r;
+      ivec2 gi = clamp(ivec2(vec2(si) * toHeightmap + 0.5), ivec2(0), ivec2(textureSize(uHeightmap, 0) - 1));
+      if (water > texelFetch(uHeightmap, gi, 0).r + 0.0002) near = true;
+    }
+    if (near && lake > -1.0) above = min(above, lake);   // (below it: a lake higher up, not ours)
+  }
+  return above;
+}
+
+// [MATERIALS+LIGHT] Filmic "shoulder": unchanged up to 0.7, then a smooth
+// curve that approaches 1 instead of clipping at it.
+vec3 filmic(vec3 c) {
+  vec3 over = max(c - 0.7, 0.0);
+  return min(c, 0.7) + 0.3 * (1.0 - exp(-over / 0.3));
 }
 
 void main() {
@@ -550,10 +744,24 @@ void main() {
     slopeRule += 0.06 * gradientNoise(q * 1.3 + 50.0).x;
   }
   vec4 w = vec4(1.0, 0.0, 0.0, 0.0);                                  // sand
-  w = mix(w, vec4(0.0, 1.0, 0.0, 0.0), smoothstep(0.02, 0.08, hRule)); // grass
+  // [MATERIALS+LIGHT] ASPECT: which way the slope faces. World z points
+  // south, so a north-facing slope has n.z < 0. North faces get less sun:
+  // snow lies lower there (we pretend they're higher), south faces dry out.
+  float northFacing = uMaterialRules ? clamp(-n.z / max(length(n.xz), 0.2), -1.0, 1.0) * smoothstep(0.02, 0.15, slope) : 0.0;
+  float snowRule = hRule + 0.06 * northFacing;
+  // [MATERIALS+LIGHT] BEFORE: sand in a band of HEIGHT (the bottom 2-8% of
+  // the range: 50-200 m on a 2500 m map). NOW: only within a few metres of
+  // the nearest water: beaches and river gravel.
+  float beach = uMaterialRules
+    ? 1.0 - smoothstep(1.5, 5.0, heightAboveWater(vWorldPos) + 2.0 * gradientNoise(vWorldPos.xz / 23.0).x)
+    : 1.0 - smoothstep(0.02, 0.08, hRule);
+  w = mix(w, vec4(0.0, 1.0, 0.0, 0.0), 1.0 - beach);                  // grass
   w = mix(w, vec4(0.0, 0.0, 1.0, 0.0), smoothstep(0.35, 0.55, hRule)); // rock
-  w = mix(w, vec4(0.0, 0.0, 0.0, 1.0), smoothstep(0.70, 0.80, hRule)); // snow
-  w = mix(w, vec4(0.0, 0.0, 1.0, 0.0), smoothstep(0.25, 0.45, slopeRule)); // steep = rock
+  w = mix(w, vec4(0.0, 0.0, 0.0, 1.0), smoothstep(0.70, 0.80, snowRule)); // snow
+  // [MATERIALS+LIGHT] Steep = rock: BEFORE from 41-56 degrees (0.25-0.45);
+  // grass doesn't hold on 40-degree slopes. NOW from 35-45 degrees.
+  if (uMaterialRules) w = mix(w, vec4(0.0, 0.0, 1.0, 0.0), smoothstep(0.17, 0.29, slopeRule));
+  else w = mix(w, vec4(0.0, 0.0, 1.0, 0.0), smoothstep(0.25, 0.45, slopeRule)); // steep = rock
 
   // [EROSION] Where the droplets left sediment, the ground is sand/gravel
   // (not on snow). The flow is used further down, to darken wet ground.
@@ -563,6 +771,12 @@ void main() {
     vec2 uv = (texel * uErosionScale + 0.5) / vec2(textureSize(uErosionMap, 0));
     erosion = texture(uErosionMap, uv).rg;
     float sediment = smoothstep(0.15, 0.6, erosion.g) * (1.0 - w.w);
+    // [MATERIALS+LIGHT] BEFORE: sediment = sand everywhere (blotchy sand
+    // patches on hillsides). NOW: on flat valley floors it's fertile soil
+    // (grass, made lusher below); on slopes it's loose debris (rock/scree).
+    if (uMaterialRules) w = mix(w, mix(vec4(0.0, 1.0 - w.w, 0.0, w.w), vec4(0.0, 0.0, 1.0 - w.w, w.w),
+                                       smoothstep(0.06, 0.15, slope)), sediment);
+    else
     w = mix(w, vec4(1.0 - w.w, 0.0, 0.0, w.w), sediment);
   }
 
@@ -628,6 +842,32 @@ void main() {
   // [EROSION] Water channels: darker, damp soil (less on snow and rock).
   albedo *= 1.0 - 0.35 * smoothstep(0.2, 0.9, erosion.r) * (w.x + w.y);
 
+  // [MATERIALS+LIGHT] Colour variation that the 4 tiling textures can't give.
+  if (uMaterialRules) {
+    vec2 q = vWorldPos.xz;
+    float big = gradientNoise(q / 900.0).x + 0.5 * gradientNoise(q / 260.0).x;
+    // GRASS: real grass is darker and less saturated than the texture.
+    // Lush (deep green) low down and where water collects; dry (yellow-
+    // brown) high up, on south faces and in patches.
+    float dryness = clamp(0.35 + 1.3 * (h - 0.25) - 0.35 * northFacing + 0.45 * big
+                          - 0.6 * smoothstep(0.1, 0.7, erosion.r + erosion.g), 0.0, 1.0);
+    vec3 grassTint = mix(vec3(0.72, 0.85, 0.66), vec3(1.15, 1.02, 0.66), dryness);
+    float grey = dot(albedo, vec3(0.3, 0.59, 0.11));
+    albedo = mix(albedo, mix(vec3(grey), albedo, 0.8) * grassTint, w.y);
+    // ROCK: strata (layers of different rock, bands in height, bent by
+    // noise; faded where the bands would be smaller than a pixel), and dark
+    // streaks where water runs down it.
+    float bandFade = 1.0 - smoothstep(1.5, 4.0, fwidth(vWorldPos.y));
+    float strata = sin(vWorldPos.y / 6.0 + 3.0 * gradientNoise(q / 180.0).x) * 0.5 + 0.5;
+    albedo *= mix(1.0, 0.82 + 0.3 * strata, w.z * 0.7 * bandFade);
+    albedo *= 1.0 - 0.3 * smoothstep(0.3, 0.9, erosion.r) * w.z;
+    // SCREE: on rock at 28-38 degrees above the grass line: loose, lighter,
+    // greyer broken rock (the aprons thermal erosion made).
+    float scree = w.z * smoothstep(0.11, 0.14, slope) * (1.0 - smoothstep(0.2, 0.24, slope)) * smoothstep(0.25, 0.4, hRule);
+    albedo = mix(albedo, vec3(dot(albedo, vec3(0.33))) * vec3(1.18, 1.16, 1.12) + 0.02, scree);
+    albedo *= 0.92 + 0.16 * smoothstep(-0.8, 0.8, big); // and broad light/dark patches everywhere
+  }
+
   // [WEATHER] WET GROUND is darker: water fills the pores, so less light
   // scatters back out of the surface. Snow doesn't (it's snow).
   // PUDDLES: on flat ground, where noise says so (more where the erosion
@@ -642,6 +882,28 @@ void main() {
     float flatness = smoothstep(0.965, 0.99, nMacro.y);
     puddle = flatness * smoothstep(0.55 - 0.65 * wet, 0.6 - 0.65 * wet, noise) * smoothstep(0.2, 0.5, wet);
     albedo *= mix(1.0, 0.65, wet) * (1.0 - 0.5 * puddle);
+  }
+
+  // ===========================================================================
+  // [VEGETATION] FORESTS on the ground. The same density the trees use
+  // (vegetation.js). Near the camera the trees are real (instanced) and
+  // the ground under them is FOREST FLOOR (needles, leaf litter, shade:
+  // darker and browner). Where the trees end (from 75% to 100% of the tree
+  // distance) the forest becomes a CANOPY COLOUR: from far away, a forest
+  // is a dark green texture with a bit of variation. No trees on beaches
+  // (sand weight) or above the tree line; snow cover lightens the canopy.
+  // ===========================================================================
+  if (uVegetation && !uShowWeights) {
+    float forest = forestDensity(vWorldPos.xz, h, nMacro.y) * (1.0 - w.x) * (1.0 - w.w * (1.0 - uSnowCover));
+    float distXZ = length(vWorldPos.xz - uCameraPos.xz);
+    float far = uTreesDrawn ? smoothstep(0.75 * uTreeDistance, uTreeDistance, distXZ) : 1.0;
+    // Crowns and gaps: noise at ~tree size, faded out where smaller than a pixel.
+    float crowns = gradientNoise(vWorldPos.xz / 9.0).x * (1.0 - smoothstep(2.0, 5.0, footprint));
+    float variation = 0.8 + 0.3 * gradientNoise(vWorldPos.xz / 60.0).x + 0.35 * crowns;
+    vec3 canopy = mix(vec3(0.05, 0.095, 0.055), vec3(0.075, 0.145, 0.05), broadleafShare(h, vWorldPos.xz)) * variation;
+    canopy = mix(canopy, vec3(0.6, 0.63, 0.66), 0.45 * uSnowCover);
+    albedo = mix(albedo, albedo * vec3(0.7, 0.62, 0.5), forest * (1.0 - far) * 0.85); // forest floor
+    albedo = mix(albedo, canopy, smoothstep(0.0, 0.5, forest) * far);                // canopy
   }
 
   // [TEXTURE SPLATTING] Debug: show the weights as colours
@@ -663,6 +925,14 @@ void main() {
     albedo = mix(albedo, vec3(1.0, 0.3, 0.6), erosion.g);
   }
 
+  // [MATERIALS+LIGHT] Sky visibility from the AO map (1 = open sky).
+  float skyVisible = 1.0;
+  if (uUseAO) {
+    vec2 texel = (vWorldPos.xz + uHalfWorld) / uCellSize;
+    vec2 uv = (texel * uAOScale + 0.5) / vec2(textureSize(uAO, 0));
+    skyVisible = texture(uAO, uv).r;
+  }
+
   // --- Simple lighting: Lambert diffuse + sky ambient ---
   float diffuse = max(dot(n, uSunDir), 0.0);
   float sunVisible = 1.0; // [WEATHER] shadow x cloud shadow, kept for the puddles' glints
@@ -677,14 +947,25 @@ void main() {
     sunVisible = texture(uShadowMap, uv).r;  // [WEATHER] was diffuse *= ...
   }
   sunVisible *= cloudShadow(vWorldPos, uSunDir); // [CLOUDS] less sun under a cloud
+  sunVisible *= treeShadow(vWorldPos, 1.0);      // [TREE SHADOWS] trees cast shadows on the ground
   diffuse *= sunVisible;
   // [ATMOSPHERE] BEFORE: always the fixed colours of the "else" branch.
   // NOW: sunlight coloured by the air it crossed, ambient = the average sky.
+  // [MATERIALS+LIGHT] BEFORE: ambient = skyAmbient() * 0.6 everywhere.
+  // NOW: sky light x how much sky it sees (a bit more of it: the average
+  // point doesn't see all of the sky), plus BOUNCE light for the rest: the
+  // terrain it sees instead, lit by the sun and sky, reflecting ~20%.
   vec3 lit;
-  if (uAtmosphere) lit = albedo * (uSunColor * diffuse + skyAmbient() * 0.6);
+  vec3 skyLight = uAtmosphere ? skyAmbient() : vec3(0.25, 0.30, 0.40) * mix(0.1, 1.0, uDaylight);
+  vec3 sunLight = uAtmosphere ? uSunColor : vec3(1.0, 0.95, 0.85) * uDaylight;
+  vec3 bounce = 0.2 * (sunLight * max(uSunDir.y, 0.0) * 0.6 + skyLight * 0.7);
+  vec3 ambient = uUseAO ? skyLight * 0.72 * skyVisible + bounce * (1.0 - skyVisible)
+                        : skyLight * (uAtmosphere ? 0.6 : 1.0);
+  if (uAtmosphere) lit = albedo * (uSunColor * diffuse + ambient);
   else lit = albedo * (vec3(1.0, 0.95, 0.85) * diffuse * uDaylight +            // [DAY/NIGHT] * uDaylight
-                       vec3(0.25, 0.30, 0.40) * mix(0.1, 1.0, uDaylight) + uFlash * 0.5); // [WEATHER] + flash
-  bool debugView = uChunkTint != vec3(0.0) || uShowWeights || uShowErosion;
+                       ambient + uFlash * 0.5); // [WEATHER] + flash [MATERIALS+LIGHT] ambient was the fixed colour
+  if (uShowAO) lit = vec3(skyVisible);  // [MATERIALS+LIGHT] debug
+  bool debugView = uChunkTint != vec3(0.0) || uShowWeights || uShowErosion || uShowAO;
 
   // [WEATHER] REFLECTIONS on wet ground. A puddle is a flat mirror (its
   // normal is straight up, plus rain ripples); wet ground is only a little
@@ -705,7 +986,8 @@ void main() {
 
   // [ATMOSPHERE] BEFORE: always the distance fog below. NOW: aerial perspective.
   if (uAtmosphere && !debugView) {
-    outColor = vec4(aerialPerspective(lit, uCameraPos, vWorldPos), 1.0);
+    vec3 seen = aerialPerspective(lit, uCameraPos, vWorldPos);
+    outColor = vec4(uFilmic ? filmic(seen) : seen, 1.0); // [MATERIALS+LIGHT] filmic
     return;
   }
 
@@ -713,7 +995,8 @@ void main() {
   float dist = length(vWorldPos - uCameraPos);
   float fog = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
   if (debugView) fog = 0.0; // [GEOMIPMAPPING] debug views: no fog
-  outColor = vec4(mix(lit, uFogColor, fog), 1.0);
+  vec3 color = mix(lit, uFogColor, fog);
+  outColor = vec4(uFilmic && !debugView ? filmic(color) : color, 1.0); // [MATERIALS+LIGHT] filmic
 }
 `;
 
@@ -1010,7 +1293,13 @@ export class TerrainRenderer {
                         // [ATMOSPHERE]
                         'uAtmosphere', 'uSkyLut', 'uBetaR', 'uBetaM', 'uSunColor', 'uNightSky',
                         'uDaylight', // [DAY/NIGHT]
+                        // [MATERIALS+LIGHT]
+                        'uMaterialRules', 'uUseAO', 'uAO', 'uAOScale', 'uShowAO', 'uFilmic',
+                        'uSeaLevel', 'uWaterMap', 'uWaterScale',
+                        'uKeepShore', // [SHORE FIX 2]
                         ...WEATHER_UNIFORMS, // [WEATHER]
+                        'uVegetation', 'uTreesDrawn', 'uForestCover', 'uTreeLine', 'uTreeDistance', // [VEGETATION]
+                        'uTreeShadows', 'uTreeShadowMap', 'uTreeShadowMatrix', 'uTreeShadowDepth', // [TREE SHADOWS]
                         ...CLOUD_UNIFORMS]) { // [CLOUDS]
       this.uniforms[name] = gl.getUniformLocation(this.program, name);
     }
@@ -1038,9 +1327,11 @@ export class TerrainRenderer {
     // [SHADOWS] The shadow-map builder, and a counter that changes with every
     // new terrain (so the shadow map knows it must be rebuilt).
     this.shadows = new TerrainShadows(gl);
+    this.ao = new TerrainAO(gl); // [MATERIALS+LIGHT] sky visibility map
     this.atmosphere = new Atmosphere(gl); // [ATMOSPHERE] sky texture + sky shader
     this.clouds = new Clouds(gl, ATMOSPHERE_GLSL); // [CLOUDS] framebuffers + cloud shaders
     this.precipitation = new Precipitation(gl, ATMOSPHERE_GLSL); // [WEATHER] rain and snow particles
+    this.vegetation = new Vegetation(gl, { ATMOSPHERE_GLSL, CLOUD_GLSL, CLOUD_UNIFORMS, DETAIL_GLSL }); // [VEGETATION]
     this.terrainVersion = 0;
 
     this.erosionMap = null; // [EROSION] flow + sediment texture (uploadErosionMap)
@@ -1380,7 +1671,10 @@ export class TerrainRenderer {
            sunDir: givenSunDir, moonDir = [0, -1, 0], moonIllumination = 0, starMatrix, // [DAY/NIGHT]
            clouds, cloudCoverage, cloudBase, cloudThickness, cloudSize, cloudDensity, // [CLOUDS]
            cloudWind, cloudResolution,
-           weather = CALM }) { // [WEATHER] weather.js Weather.frame()
+           weather = CALM, // [WEATHER] weather.js Weather.frame()
+           materialRules = true, ao = true, filmic = true, // [MATERIALS+LIGHT]
+           // [VEGETATION] trees/grass: instanced near the camera; vegetation: forests at all
+           vegetation = false, trees = true, grass = true, forestCover = 0.5, treeLine = 0.42, treeDistance = 1200 }) {
     const gl = this.gl;
     // [WEATHER] Atmosphere off: the fog greys with overcast and flashes.
     // BEFORE: const fog = [0.62, 0.74, 0.86];
@@ -1541,6 +1835,14 @@ export class TerrainRenderer {
       });
     }
 
+    // [MATERIALS+LIGHT] The sky-visibility map: rebuilt only when the
+    // terrain or Height changes (it doesn't depend on the sun).
+    let aoRebuilt = false;
+    if (ao) {
+      aoRebuilt = this.ao.update({ heightmap: this.heightmap, gridSize: this.gridSize, cellSize: this.cellSize,
+                                   heightScale, terrainVersion: this.terrainVersion });
+    }
+
     // [ATMOSPHERE] Sun colour + (if the sun, haze or camera height changed)
     // a new sky texture. Then the sky itself, behind everything: BEFORE, the
     // clear colour above was the sky.
@@ -1567,6 +1869,43 @@ export class TerrainRenderer {
       coverage: cloudCoverage, sigma: cloudDensity,
       offset: [(windTravel * 0.8) % wrap, 0, (windTravel * 0.6) % wrap],
     };
+    // =========================================================================
+    // [VEGETATION] Everything the tree/grass shaders need (built here now:
+    // [TREE SHADOWS] the shadow pass below needs it before the scene).
+    // =========================================================================
+    const vegState = {
+      viewProj, cullViewProj: viewProj, cameraPos, time, wind: Math.max(1.5, 0.25 * weather.wind), // ground wind (m/s), as for the rain
+      forestCover, treeLine, treeDistance, trees: trees && drawMode !== 'wire',
+      grass: grass && drawMode !== 'wire' && lodCameraHeight < 60, // grass only matters when you're low
+      gridSize: this.gridSize, cellSize: this.cellSize, halfWorld: this.halfWorld, heightScale,
+      detailAmplitude, detailOctaves, detailFade, lodCamera,
+      waterScale: water && this.waterMap ? (this.waterSize - 1) / (this.gridSize - 1) : 0, seaLevel: water ? seaLevel : -1,
+      lightDir, shadows: shadows && !!this.shadows.texture, shadowScale: (this.shadows.size - 1) / (this.gridSize - 1),
+      useAO: ao && !!this.ao.texture, aoScale: (this.ao.size - 1) / (this.gridSize - 1),
+      fog, fogDensity: 1.0 / worldSize, daylight, filmic, snowCover: weather.snowCover,
+      units: { heightmap: 0, normalMap: 1, shadowMap: 3, waterMap: 5, ao: 8 },
+      setAtmosphere: (u) => {
+        if (atmosphere) this.atmosphere.setUniforms(u, true);
+        else { gl.uniform1i(u.uAtmosphere, 0); gl.uniform1f(u.uFlash, weather.flash); }
+      },
+      setClouds: (u) => { if (this.clouds.noise) this.clouds.setUniforms(u, cloudSettings); },
+    };
+    // [TREE SHADOWS] The trees seen from the sun, into their shadow map.
+    // Its own framebuffer, so before the scene; it needs the heightmap,
+    // normal map and water map, which the terrain pass binds only later.
+    // [TREE OVERHAUL] First, where every tree stands (one texel per tree),
+    // used by the shadow pass and the trees themselves.
+    this.vegetation.shadowMatrix = null;
+    let treeShadows = false;
+    if (vegetation && vegState.trees) {
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.heightmap);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.normalMap);
+      gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, this.waterMap);
+      gl.activeTexture(gl.TEXTURE0);
+      this.vegetation.place(vegState);
+      if (shadows) treeShadows = this.vegetation.drawShadows(vegState);
+    }
+
     if (cloudSettings.enabled) {
       this.clouds.beginScene(cloudResolution);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -1646,6 +1985,32 @@ export class TerrainRenderer {
     gl.uniform1f(this.uniforms.uErosionScale, (this.erosionSize - 1) / (this.gridSize - 1));
     gl.uniform1i(this.uniforms.uShowErosion, tintMode === 'erosion' && this.erosionMap ? 1 : 0);
 
+    // [MATERIALS+LIGHT] AO map on unit 8, the water map (beaches) on unit 5.
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_2D, this.ao.texture);
+    gl.uniform1i(this.uniforms.uAO, 8);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, this.waterMap);
+    gl.uniform1i(this.uniforms.uWaterMap, 5);
+    gl.activeTexture(gl.TEXTURE0);
+    const useAO = ao && !!this.ao.texture;
+    gl.uniform1i(this.uniforms.uUseAO, useAO ? 1 : 0);
+    gl.uniform1f(this.uniforms.uAOScale, (this.ao.size - 1) / (this.gridSize - 1));
+    gl.uniform1i(this.uniforms.uShowAO, tintMode === 'ao' && useAO ? 1 : 0);
+    gl.uniform1i(this.uniforms.uMaterialRules, materialRules ? 1 : 0);
+    gl.uniform1i(this.uniforms.uFilmic, filmic ? 1 : 0);
+    gl.uniform1f(this.uniforms.uSeaLevel, seaLevel);
+    gl.uniform1f(this.uniforms.uWaterScale, this.waterMap ? (this.waterSize - 1) / (this.gridSize - 1) : 0);
+    gl.uniform1i(this.uniforms.uKeepShore, water && this.waterMap ? 1 : 0); // [SHORE FIX 2]
+    // [VEGETATION]
+    const drawTrees = vegetation && trees && drawMode !== 'wire';
+    gl.uniform1i(this.uniforms.uVegetation, vegetation ? 1 : 0);
+    gl.uniform1i(this.uniforms.uTreesDrawn, drawTrees ? 1 : 0);
+    gl.uniform1f(this.uniforms.uForestCover, forestCover);
+    gl.uniform1f(this.uniforms.uTreeLine, treeLine);
+    gl.uniform1f(this.uniforms.uTreeDistance, treeDistance);
+    this.vegetation.setShadowUniforms(this.uniforms); // [TREE SHADOWS]
+
     // [GPU HEIGHTMAP] BEFORE: each chunk bound its own VAO inside the loop.
     // NOW: every chunk uses the same grid, so bind it once for all of them.
     // [CDLOD] CDLOD nodes use the same grid too (patch N = chunk size).
@@ -1720,6 +2085,20 @@ export class TerrainRenderer {
         gl.drawElements(gl.LINES, item.part.lineCount, gl.UNSIGNED_SHORT, item.part.lineOffset * 2);
         drawCalls++;
       }
+    }
+
+    // =========================================================================
+    // [VEGETATION] Trees and grass: opaque, so before the (see-through)
+    // water. Two instanced draws; the textures are still bound from above.
+    // =========================================================================
+    let vegetationStats = null;
+    if (vegetation && drawMode !== 'wire' && (trees || grass)) {
+      const s = vegState; // [TREE SHADOWS] built above, before the shadow pass
+      this.vegetation.draw(s);
+      gl.enable(gl.CULL_FACE); // (vegetation draws both sides of its triangles)
+      vegetationStats = this.vegetation.stats;
+      drawCalls += (s.trees ? 2 : 0) + (s.grass ? 1 : 0); // [LEAF CARDS] trees + cards
+      gl.bindVertexArray(this.gridVao);
     }
 
     // =========================================================================
@@ -1824,6 +2203,9 @@ export class TerrainRenderer {
       cloudImage: cloudSettings.enabled ? [this.clouds.cloudWidth, this.clouds.cloudHeight] : null, // [CLOUDS]
       lightIsMoon: light.useMoon, // [DAY/NIGHT]
       particles: this.precipitation.count, // [WEATHER]
+      aoRebuilt, aoSize: this.ao.size, // [MATERIALS+LIGHT]
+      vegetation: vegetationStats, // [VEGETATION]
+      treeShadows, // [TREE SHADOWS] true if the trees' shadow map was drawn this frame
     };
   }
 

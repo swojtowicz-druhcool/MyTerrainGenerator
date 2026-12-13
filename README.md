@@ -15,7 +15,7 @@ python3 -m http.server 8000
 Then open http://localhost:8000. Any static host works too (GitHub Pages,
 Netlify, an artifact link…).
 
-Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faster.
+Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faster (4×), **Ctrl** to go 25% slower, **Camera speed** slider (top of the panel, 10–50,000 km/h, 400 to start) or mouse wheel to change the base speed.
 
 ## How it works (read the files in this order)
 
@@ -36,7 +36,9 @@ Controls: drag to look, **WASD** to move, **Q/E** down/up, **Shift** to go faste
 | 4h | `src/atmosphere.js` | Atmospheric scattering: the sky texture, sunlight colour, aerial perspective, the sky shader |
 | 4i | `src/clouds.js` | Volumetric clouds: 3D noise, the ray march, the scene framebuffer, compositing |
 | 4j | `src/daynight.js` | Day/night: sun and moon positions from time, latitude and season; star rotation; which light is the main one |
+| 4l | `src/ao.js` | Ambient occlusion: how much sky each point sees, baked from the heightmap on the GPU |
 | 4k | `src/weather.js` | Weather: presets and transitions, wet ground and snow cover over time, lightning, rain/snow particles |
+| 4m | `src/vegetation.js` | Vegetation: where forests grow, instanced trees and grass placed and grounded on the GPU |
 | 5 | `src/renderer.js` | Heightmap texture, the vertex shader that turns grid coords + heights into positions and normals, loop over visible chunks: **`gl.drawElements(gl.TRIANGLES, …)`** |
 | 6 | `src/camera.js`, `src/math.js` | Fly camera, perspective + view matrices |
 | – | `src/main.js` | Glue: UI → generate → upload → render loop |
@@ -81,6 +83,343 @@ Things to try:
   gets coarse. 64 is a decent middle.
 * GPU memory went *down*: one tiny shared 16-bit index buffer replaces a giant
   32-bit one.
+
+## Sharing a view
+
+Tagged **`[CAMERA STATS]`**. The stats show the camera as
+`[x, y, z, yaw, pitch]` and its height above the ground. **Copy camera view**
+(under the Vegetation section) puts `terrain.view([...])` in a text box and on
+the clipboard. Paste it into the browser console to come back to exactly that
+view, which is handy for reporting a bug.
+
+## Leaf flicker (fix)
+
+Tagged **`[LEAF FLICKER]`** (in `src/vegetation.js`).
+
+The crowns sparkled. Leaf detail (cut-out leaves on the cards, holes and fine
+shading on the crowns) was drawn at the same size at any distance, so further
+away a leaf was smaller than a pixel. From frame to frame, as the camera or the
+wind moved, it hit a pixel or missed it. Now the leaf functions know how big a
+pixel is (`fwidth`) and drop detail smaller than about 2–4 pixels: card leaves
+grow and merge into soft clusters, and crown holes and fine shading fade out.
+Cards also take their tree shadow at their centre, so the speckle they cast on
+themselves no longer moves as they turn to face the camera.
+
+## Leaf cards (done)
+
+Every change is tagged **`[LEAF CARDS]`** (in `src/vegetation.js`, plus the
+stats line in `src/main.js` and the draw count in `src/renderer.js`).
+
+Small squares (**cards**) now stick out of the crowns: 35 leaf-cluster cards
+per broadleaf tree (7 per clump, mostly on the upper, outer side) and 30
+needle sprays per conifer (one at each branch tip).
+
+- Each card **faces the viewer** (a billboard), so it's never seen edge-on.
+  In the shadow pass it faces the sun instead, so its shadow has the same shape.
+- The leaves are **cut out in the fragment shader**, with no texture. The
+  card is split into a small grid, and each cell holds one pointed leaf at a
+  random spot and angle. There are fewer leaves towards the card's edge, so
+  it reads as a ragged cluster. Needles are thin and point outwards. The
+  rest of the card is thrown away (`discard`), in the shadow map too.
+- Each leaf gets its own random brightness.
+- Cards exist only **within 300 m** (they shrink away from 180 m). They are a
+  second instanced draw over just the middle cells of the tree grid: every
+  instance runs all of its mesh's vertices even where no tree grows, so the
+  cards in the main draw would have cost more than the trees.
+
+| Where | What changed |
+|---|---|
+| `src/vegetation.js` | card quads in the mesh, billboarding in the tree vertex shader, `cardLeaf()`, `drawCards()`, card shadow bias |
+| `src/renderer.js` | trees now count 2 draws (trees + cards) |
+| `src/main.js` | stats: leaf-card instances |
+
+Things to try: stand in a forest and look up at the crowns against the sky;
+fly along a forest edge at treetop height; look at the needle sprays on
+conifers up close.
+
+## Tree overhaul (done)
+
+Every change is tagged **`[TREE OVERHAUL]`** (in `src/vegetation.js` and
+`src/renderer.js`).
+
+The old trees were one smooth turned shape lit with faceted normals: they
+read as green rocks. Still no textures or downloaded models, but:
+
+- **Broadleaf trees** are a trunk plus 5 round **clumps**, placed a little
+  differently on every tree, so outlines are lumpy and varied.
+- **Conifers** are a trunk plus 5 star-shaped **tiers** of drooping branch
+  tips, smaller towards the top.
+- **Soft lighting**: each crown is lit as one soft ball shaped by its
+  clumps, darker inside and underneath (but never black: light comes
+  through leaves).
+- **Leaves from noise**: a 3D noise pattern gives light and dark leaf
+  clusters, and where a clump turns edge-on, pixels are thrown away
+  (`discard`), so the outline breaks up and sky shows through. The tree
+  shadows use the same cut, so they are dappled. Looking towards the sun,
+  leaves glow a little.
+- **Per-tree colour**: lighter, darker, yellower or bluer.
+- **Placement once per tree**: a small pass writes where every tree stands
+  (ground height, size, species) into a texture, one texel per tree, and the
+  tree vertices just read it. Before, every vertex recomputed it; with about 3×
+  more vertices per tree that would have been too slow.
+
+| Where | What changed |
+|---|---|
+| `src/vegetation.js` | new tree mesh (clumps, tiers), `LEAF_GLSL`, placement pass `place()`, colours, lighting |
+| `src/renderer.js` | calls `vegetation.place()` before the tree shadow pass |
+
+Things to try: fly low through a broadleaf forest and look up at the
+crowns against the sky; look towards a low sun; compare conifers high up
+with broadleaf trees in the valleys.
+
+## Shorelines (fix)
+
+Tagged **`[SHORE FIX 2]`** (in `src/water.js`, `src/renderer.js`, `src/vegetation.js`).
+
+* **Dry cells by a lake took the wrong water's level.** `water.js` spreads
+  each water's level out under the dry land around it (so a lake stays flat
+  up to its shore). A dry cell took the level of whichever water reached it
+  *first*. Where a river runs into a lake, the shore cells often took the
+  river's level, metres above the lake, which they can't hide. So they were
+  set 50 m below the ground, and the lake sloped down into them. That cut
+  the shoreline off along straight cell edges, and it tilted the lake's
+  "slope" map, so the lake seemed to flow in a streak of stretched waves.
+  Now the spread goes in rings, and a cell reached by several waters in
+  the same ring takes the **lowest** level it can hide (`spreadLevels()`).
+* **Detail noise made puddles and islands.** The detail noise moves the
+  ground by up to tens of metres. On a flat shore it dug holes under the
+  water level all over the meadow, and raised bumps out of the shallows.
+  Now, with water on, the noise can't carry the ground across the water
+  level. It also fades out near the water, so banks meet the water
+  smoothly (`keepShore()`, used by the terrain, the water and the trees).
+
+## Tree shadows (done)
+
+Every change is tagged **`[TREE SHADOWS]`** (in `src/vegetation.js` and
+`src/renderer.js`).
+
+The terrain shadow map (step 8) marches the heightmap, so it knows nothing
+about trees. Trees now get a classic **shadow map**: each frame the trees are
+drawn from the sun with an orthographic camera into a 2048² depth texture
+that covers the tree distance around the camera (snapped to texels so it does
+not shimmer). The terrain, the trees and the grass then look up that depth
+map (`sampler2DShadow`, 3×3 PCF) and darken where something nearer the sun
+was drawn. Only trees that are on screen, or whose shadow tip is on screen,
+are drawn into it. The shadow fades out at the edge of the map.
+
+| Where | What changed |
+|---|---|
+| `src/vegetation.js` | depth-only tree program, `drawShadows()`, `TREE_SHADOW_GLSL` (`treeShadow()`), culling by the camera |
+| `src/renderer.js` | shadow pass before the scene; terrain multiplies sunlight by `treeShadow()` |
+| `src/main.js` | stats line "tree shadow" |
+
+Things to try: turn **Shadows** off and on in a forest; set a low sun
+(evening) to see long tree shadows across meadows.
+
+## Step 17 (done): vegetation
+
+Every change is tagged **`[VEGETATION]`**. The new file `src/vegetation.js`
+opens with an explanation.
+
+A 32 km world forested every 12 metres holds millions of trees, far too many
+to store or draw. Three ideas make it cheap:
+
+* **Trees only near the camera, made on the fly.** This is the rain trick
+  again. One instanced draw puts one instance in each cell of a 12 m grid
+  around the camera (up to "Tree distance"). The grid is snapped to the
+  *world*, so a given cell always holds the same tree. Each instance, in the
+  vertex shader:
+  * hashes its cell coordinates into random numbers (position in the cell,
+    size, species, rotation);
+  * finds the ground with **the same height function as the terrain**
+    (heightmap plus detail noise), so it stands on it rather than floating;
+  * asks `forestDensity()` whether a tree grows there. If not, its vertices
+    all go to one point outside the screen, which gives no triangles.
+
+  Nothing is stored on the CPU. Most instances throw themselves away; the
+  stats show how many the GPU looked at.
+* **One mesh, two species.** The tree is 8 rings of 8 vertices. A table gives
+  each ring's height and radius: a stack of cones for **conifers**, a short
+  trunk and a round crown for **broadleaf** trees. Normals come from the
+  profile's slope. A random wobble per vertex and alternating ring rotations
+  break up the turned-wood look. Lighting matches the terrain: sun times the
+  shadow map times the cloud shadow, sky light times the AO map, and aerial
+  perspective. Leaves use "wrap" lighting, because light comes through them
+  and the far side isn't black.
+* **Far away, a forest is a colour.** From 75% to 100% of the tree distance
+  the trees shrink to nothing. The **terrain shader** evaluates the same
+  `forestDensity()` and fades in a dark canopy colour over that same range,
+  with noise at crown size, so the switch is hard to spot. Under the near
+  trees the ground becomes **forest floor**, darker and browner.
+
+`forestDensity()` places forests the way real ones grow:
+
+* in **patches**, from noise at several sizes with ragged edges ("Forest
+  cover" moves the threshold);
+* below a **tree line** where they thin out and get smaller;
+* not on slopes over ~35°, not on beaches or in water;
+* with **broadleaf trees low down and conifers higher up**.
+
+**Grass**: when the camera is less than 60 m above the ground, a second
+instanced draw puts one tuft of 4 blades (triangles made from
+`gl_VertexID`, with no buffers at all) in every 0.5 m cell within ~30 m. The
+tufts bend in waves of wind. There is no grass on steep ground, at the rock
+line, on beaches, or under snow.
+
+| Where | What changed |
+|-------|--------------|
+| `src/vegetation.js` | **New.** `VEGETATION_GLSL` (forest density, species mix), the ground function shared with the terrain, the tree and grass vertex shaders, the shared plant fragment shader, the lathe tree mesh, `Vegetation.draw()` |
+| `src/renderer.js` | Trees and grass drawn after the terrain, before the water, using the terrain's bound textures; terrain shader: forest floor near, canopy colour far |
+| `src/camera.js` | The near plane follows the height above the ground (it was 6.5 m on a 32 km world, which cut the grass at your feet away) |
+| `src/main.js`, `index.html` | Vegetation section: Vegetation (V), Trees, Grass, Forest cover, Tree line, Tree distance; stats |
+
+Things to try:
+
+* Fly low over a valley (Q) and toggle V.
+* Drag Tree distance down to 300 m and fly: the trees turn into canopy colour
+  at the edge of the ring. At 3000 m the forests are real trees out to the
+  far hills (and the GPU works harder).
+* Forest cover 0 → 1: from scattered woods to a forest with clearings.
+  Tree line: drag it down and the forests retreat into the valleys.
+* Snow preset: snow on the crowns, grass disappears.
+* Sun elevation 5°: the trees catch the terrain's shadows.
+* Ideas to go further:
+  * do the per-instance work once per cell in a compute-like pass (transform
+    feedback) instead of in every vertex;
+  * billboard "impostors" for mid-distance trees;
+  * trees in the shadow map, so they cast shadows;
+  * rocks and bushes as more instanced species;
+  * leaves that change colour with the season (day of year).
+
+## Step 16 (done): materials and light
+
+Every change is tagged **`[MATERIALS+LIGHT]`**. The new file `src/ao.js` opens
+with an explanation.
+
+**Light.**
+
+* **Ambient occlusion** (`ao.js`). About half the light outdoors comes from
+  the whole sky, and until now every point got all of it, so valleys and
+  gullies were as bright as hilltops and the land looked flat. A GPU pass now
+  bakes **sky visibility** into a texture. For each texel it looks in 16
+  directions, walks out over the heightmap to find the horizon angle `h`, and
+  averages `1 − sin(h)`, the part of that slice of sky above the horizon.
+  Slopes count too (uphill, the horizon is high), so this replaces "sky light
+  depends on which way the surface faces". It's the most expensive pass we run
+  (16 × 32 lookups per texel), so it's baked once and rebuilt only when the
+  terrain or Height changes, never per frame.
+* **Bounce light.** What a point doesn't see of the sky, it sees of terrain,
+  which reflects about 20% of its sun and sky light. So the hidden part gets
+  that instead of black.
+* **Filmic highlights.** Colours above 0.7 are compressed smoothly towards 1
+  (the "shoulder" of a film response curve) instead of clipping, so sunlit
+  snow keeps its shading.
+
+**Materials.** Decided by what the terrain *did* and where it *is*, not just
+height and slope:
+
+* **Beaches** only within a few metres of the nearest water. The water map's
+  second channel already holds the nearest lake or river level for dry land.
+  Before, sand was a height band: 50–200 m of sand on a 2500 m map.
+* **Sediment** from the erosion map: on flat valley floors it's fertile soil
+  (lush grass); on slopes it's loose debris (rock). Before, it was sand
+  everywhere, which made the blotchy sand patches on hillsides.
+* **Rock from 35°** (was 41°: grass doesn't hold on a 40° slope), and a
+  lighter, greyer **scree** band at 28–38° above the grass line.
+* **Aspect**: world z points south, so north-facing slopes have `n.z < 0`.
+  Snow comes lower there, and grass is drier on south faces.
+* **Grass colour** varies on a large scale: deep green low down and where water
+  collects, yellow-brown high up and on sunny slopes. It's also darker and less
+  saturated, closer to real grass.
+* **Rock strata**: bands in height, bent by noise and faded out where they'd be
+  smaller than a pixel. Plus dark streaks where water runs down rock.
+
+"Realistic materials" (I) switches back to the old rules, so you can compare.
+
+| Where | What changed |
+|-------|--------------|
+| `src/ao.js` | **New.** `TerrainAO`: horizon-based sky visibility, a GPU pass into an R8 texture with mipmaps |
+| `src/renderer.js` | Terrain shader: material rules (beaches, sediment, rock angle, scree, aspect, grass tint, strata, streaks), AO + bounce ambient, filmic shoulder, AO debug tint; binds the AO map (unit 8) and water map (unit 5) for the terrain |
+| `src/main.js`, `index.html` | Realistic materials (I), Ambient occlusion (J), Filmic highlights; Tint: Ambient occlusion; stats |
+
+Things to try:
+
+* From the valley viewpoint, toggle J: the valleys and the creases between
+  ridges get their depth back. Tint: Ambient occlusion shows the map itself.
+* Toggle I: the sand patches on the hills come back, the snow line flattens,
+  and the grass turns one uniform green.
+* Fly round a mountain: more snow on its north side.
+* Sun elevation 5°: with AO, the shadowed valleys aren't flat grey any more.
+* Ideas to go further: a 5th material layer for scree/gravel, bent normals
+  (the *direction* of the open sky), snow that's blue in shadow, specular
+  highlights on wet rock and snow, a proper HDR pipeline (render in floating
+  point, one tone-mapping pass at the end).
+
+## Step 15 (done): realistic landforms
+
+Every change is tagged **`[LANDFORMS]`**.
+
+The terrain used to read as a model on a table, for two reasons: the
+**shapes** (fBm makes every hill a similar rounded blob) and the
+**proportions** (1 km wide, 220 m tall, hills 300 m apart). Real mountain
+ranges have 1–4 km of relief, main ridges 10–20 km apart, and most slopes
+under 35°.
+
+* **Ridged multifractal noise** (Musgrave). `1 − |noise|` has a sharp crest
+  wherever the noise crosses zero; squared, crests get sharper and valleys
+  wider. Each octave is weighted by the one before it, so detail grows on the
+  ridges and the valleys stay smooth (like real valleys full of sediment).
+* **Domain warping.** Look the noise up at `p + warp(p)` instead of `p`, where
+  the warp is more noise. The ridges bend and branch instead of running
+  straight. It costs two extra low-octave fBm lookups.
+* **A mountain mask.** Very low-frequency noise decides where the mountains
+  are ("Mountains" = how much of the map). Elsewhere the land is low, gentle
+  fBm, and mountain ranges stand on a raised base above the plains.
+* **Thermal erosion** (`thermalErosion` in `erosion.js`, after the droplets).
+  Loose rock slides down until the slope is no steeper than its **angle of
+  repose** (~33° for scree). For 40 passes, every texel that is too far above
+  a neighbour moves part (15%) of the excess down to it. Cliffs wear back, and **scree
+  aprons** pile up at their feet. Because an angle needs real metres, it uses
+  Height and world size, so with it on, the Height slider rebuilds on release.
+* **Landscape presets** set realistic proportions in one go and move the camera
+  to a valley viewpoint. The new default is **Alpine** (32 km, 2500 m peaks,
+  ridges ~8 km apart). "Toy model" is the old default, for comparison.
+
+Measured on the Alpine preset (mountain areas): mean slope about 21°, close
+to real alpine terrain; thermal erosion takes slopes steeper than 40° from 7%
+to 3% and grows the 30–40° (scree) band from 15% to 23%.
+
+What went wrong along the way (worth knowing, it's typical):
+
+* **Dead-straight ridges** across the whole map. Perlin noise lives on a square
+  grid and its zero lines like to follow the grid; ridged noise turns zero
+  lines into crests. Fix: rotate and shift every octave.
+* **Combed streaks** from too much domain warp: a strong warp stretches the
+  small octaves into parallel lines. Keep the warp gentle.
+* **A long straight escarpment** where the mountain mask switched on too
+  sharply. Fix: a wide transition.
+* **Flat-sided pyramids** from running thermal erosion to completion: every
+  big slope ends up at exactly 33°. Real faces are rock and much steeper, so
+  only a fraction of the excess slides each pass.
+
+| Where | What changed |
+|-------|--------------|
+| `src/heightfield.js` | `ridged()` multifractal; terrain type, domain warp, mountain mask |
+| `src/erosion.js` | `thermalErosion()`: angle of repose, scree slopes |
+| `src/main.js` | Thermal erosion as a cache level (noise → droplets → thermal → water); landscape presets and viewpoint; Height rebuilds when thermal is on |
+| `index.html` | Landscape preset, terrain type, Mountains, Warp; Thermal erosion + scree angle; Alpine defaults |
+
+Things to try:
+
+* Landscape: Toy model, then Alpine. Same renderer; the proportions make most
+  of the difference.
+* Terrain type fBm vs Ridged at the Alpine scale: blobs vs ridges.
+* Warp 0 vs 1.2: straight ridges vs bent, branching ones.
+* Thermal erosion off/on (look at the foot of a steep face from low down), and
+  Scree angle 25° (soft, rounded mountains) vs 45° (craggy).
+* Ideas to go further: alternate droplets and thermal passes several times
+  (each shapes the other), let the droplets use the real Height (they assume
+  fixed proportions), sharper rock strata, and glaciers (U-shaped valleys).
 
 ## Step 14 (done): weather
 
@@ -798,11 +1137,21 @@ Recommended order:
 14. ✅ **Weather**. Presets that blend the cloud and haze settings; rain and
     snow as instanced particles wrapped around the camera; wet ground,
     puddles, snow cover that build up over time; lightning.
-15. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
+15. ✅ **Realistic landforms**. Ridged multifractal noise with domain warping
+    and a mountain mask; thermal erosion (scree slopes); realistic proportions
+    as presets.
+16. ✅ **Materials and light**. Materials from erosion, water, slope and aspect;
+    ambient occlusion baked from the heightmap with bounce light; filmic highlights.
+17. ✅ **Vegetation**. Forests in patches below a tree line, as instanced trees
+    placed and grounded on the GPU near the camera and a canopy colour far
+    away; instanced grass tufts that bend in the wind. Trees cast shadows
+    through a sun-view depth map; clumped crowns, tiered conifers, noise leaves,
+    leaf cards near the camera.
+18. Alternatives to know about: **geometry clipmaps** (Losasso & Hoppe;
    nested rings around the camera), and the older **ROAM** / per-triangle CPU
    schemes, which *are* outdated because GPUs prefer big static batches.
    Mesh shaders and hardware tessellation are the cutting edge but aren't
    available in WebGL/WebGPU.
 
-Other directions worth exploring: vegetation (instanced grass and trees), infinite/streaming
+Other directions worth exploring: infinite/streaming
 terrain (a natural fit with chunks).

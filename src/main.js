@@ -3,15 +3,68 @@
 import { generateHeightfield } from './heightfield.js';
 import { buildChunkedTerrain } from './mesh.js'; // [CHUNKS] was buildTerrainMesh
 import { TerrainRenderer } from './renderer.js';
-import { FlyCamera } from './camera.js';
+import { FlyCamera, MIN_SPEED, MAX_SPEED } from './camera.js'; // [CAMERA SPEED] MIN/MAX
 import { buildSlopeMap } from './normalmap.js'; // [NORMAL MAP]
 import { buildMaterialTextures } from './materials.js'; // [TEXTURE SPLATTING]
-import { erodeHeightfield } from './erosion.js'; // [EROSION]
+import { erodeHeightfield, thermalErosion } from './erosion.js'; // [EROSION] [LANDFORMS] thermalErosion
 import { buildWater } from './water.js'; // [WATER]
 import { buildCloudNoise } from './clouds.js'; // [CLOUDS]
 import { celestial, anglesOf } from './daynight.js'; // [DAY/NIGHT]
 import { Weather, WEATHER_SLIDERS } from './weather.js'; // [WEATHER]
 
+// =============================================================================
+// [CAMERA SPEED] What changed in this file
+// BEFORE: the speed came from the world size (3.3 km/s on 32 km) times a
+//   wheel multiplier.
+// NOW: a Camera speed slider at the top of the panel, logarithmic from 10
+//   to 50,000 km/h (400 to start). The mouse wheel still works and moves
+//   the slider along.
+// =============================================================================
+//
+// =============================================================================
+// [CAMERA STATS] What changed in this file
+// BEFORE: the stats didn't say where the camera was.
+// NOW: a "camera" line, [x, y, z, yaw, pitch], and the height above the
+//   ground. Copy the line and run terrain.view([...]) in the browser
+//   console to return to exactly that view (handy for reporting a bug).
+// =============================================================================
+//
+// =============================================================================
+// [VEGETATION] What changed in this file
+// BEFORE: no plants.
+// NOW: the camera's near plane follows its height above the ground (so
+//   the grass at your feet isn't cut away); and a Vegetation section (all instant, DRAW_ONLY): Vegetation on/off (V),
+//   Trees, Grass, Forest cover, Tree line, Tree distance, passed to
+//   renderer.render(). The stats show how many tree/grass instances the
+//   GPU looked at (most of them throw themselves away: no forest there).
+// =============================================================================
+//
+// =============================================================================
+// [MATERIALS+LIGHT] What changed in this file
+// BEFORE: nothing to set for materials or ambient light.
+// NOW: three instant toggles in the Lighting section, passed to
+//   renderer.render(): Realistic materials (I), Ambient occlusion (J),
+//   Filmic highlights; and a Tint option that shows the AO map. The stats
+//   count how often the AO map was rebuilt (only when the terrain or Height
+//   changes).
+// =============================================================================
+//
+// =============================================================================
+// [LANDFORMS] What changed in this file
+// BEFORE: one kind of terrain (fBm), and defaults that made a 1 km world
+//   with 220 m hills: it looked like a model on a table.
+// NOW:
+//   - Terrain type (fBm or ridged mountains), Mountains and Warp: passed to
+//     generateHeightfield (heightfield.js), part of the noise cache key.
+//   - THERMAL EROSION after the droplets, with its own cache level:
+//     noise -> droplets -> thermal -> water. It works in real metres, so
+//     it depends on Height too: with it on, the Height slider re-runs it
+//     (and the water) when you let go.
+//   - LANDSCAPE PRESETS that set realistic proportions in one go (world
+//     size, grid, noise, height), and put the camera at a viewpoint in a
+//     valley. The default is now "Alpine" (32 km, 2500 m peaks).
+// =============================================================================
+//
 // =============================================================================
 // [WEATHER] What changed in this file
 // BEFORE: no weather.
@@ -109,6 +162,8 @@ let erosionMs = 0, erosionInfo = '';
 // (cachedHeightfield, the one we draw). Water settings re-run only this step.
 let erodedHeightfield = null, erodedKey = '';
 let waterResult = null, waterMs = 0, waterInfo = '';
+// [LANDFORMS] Between the droplets and the water: thermal erosion.
+let thermalHeightfield = null, thermalKey = '', thermalMs = 0, thermalInfo = '';
 // [NORMAL MAP] The slope map depends only on the heightfield (not on the
 // Height slider: slopes are stored in 0..1 units and scaled in the shader),
 // so we only rebuild and re-upload it when the heightfield changes.
@@ -124,6 +179,15 @@ function readParams() {
   params.lacunarity = parseFloat($('lacunarity').value);
   params.exponent = parseFloat($('exponent').value);
   params.heightScale = parseFloat($('heightScale').value);
+  // [LANDFORMS]
+  params.terrainType = $('terrainType').value;
+  params.mountains = parseFloat($('mountains').value);
+  params.warp = parseFloat($('warp').value);
+  params.thermal = $('thermal').checked;
+  params.thermalAngle = parseFloat($('thermalAngle').value);
+  for (const el of document.querySelectorAll('[data-type]')) { // greyed out for fBm
+    el.classList.toggle('inactive', el.dataset.type !== params.terrainType);
+  }
   params.drawMode = $('drawMode').value;
   // [CHUNKS] + [FRUSTUM CULLING] options
   params.chunkQuads = parseInt($('chunkQuads').value, 10);
@@ -139,6 +203,19 @@ function readParams() {
   params.lodDistance = parseFloat($('lodDistance').value);
   params.morph = $('morph').checked;
   params.normalMap = $('normalMap').checked; // [NORMAL MAP]
+  // [MATERIALS+LIGHT]
+  params.materialRules = $('materialRules').checked;
+  params.ao = $('ao').checked;
+  params.filmic = $('filmic').checked;
+  // [CAMERA SPEED] The slider is logarithmic: 0..1000 -> 10 .. 50,000 km/h.
+  camera.speed = speedFromSlider(parseFloat($('cameraSpeed').value));
+  // [VEGETATION]
+  params.vegetation = $('vegetation').checked;
+  params.trees = $('trees').checked;
+  params.grass = $('grass').checked;
+  params.forestCover = parseFloat($('forestCover').value);
+  params.treeLine = parseFloat($('treeLine').value);
+  params.treeDistance = parseFloat($('treeDistance').value);
   // [DETAIL NOISE]
   params.detail = $('detail').checked;
   params.detailLevels = parseInt($('detailLevels').value, 10);
@@ -192,11 +269,21 @@ function readParams() {
     input.nextElementSibling.textContent = input.value;
   }
   showClock(); // [DAY/NIGHT] hh:mm instead of hours
+  showSpeed(); // [CAMERA SPEED] km/h instead of 0..1000
 }
 
 // [DAY/NIGHT] The clock: hours as a float (the slider only has 0.05 h steps).
 let clockHours = parseFloat($('timeOfDay').value);
 $('timeOfDay').addEventListener('input', () => { clockHours = parseFloat($('timeOfDay').value); });
+// [CAMERA SPEED] Slider position (0..1000) <-> speed (m/s), logarithmic:
+// every step is the same PERCENTAGE change, from 10 to 50,000 km/h.
+function speedFromSlider(v) { return MIN_SPEED * (MAX_SPEED / MIN_SPEED) ** (v / 1000); }
+function sliderFromSpeed(s) { return 1000 * Math.log(s / MIN_SPEED) / Math.log(MAX_SPEED / MIN_SPEED); }
+function showSpeed() {
+  const kmh = camera.speed * 3.6;
+  $('cameraSpeed').nextElementSibling.textContent = kmh < 100 ? kmh.toFixed(0) : kmh < 10000 ? (Math.round(kmh / 10) * 10).toFixed(0) : (kmh / 1000).toFixed(0) + 'k';
+}
+
 function showClock() {
   const minutes = Math.floor(clockHours * 60) % 1440;
   $('timeOfDay').nextElementSibling.textContent =
@@ -218,7 +305,8 @@ async function regenerate() {
   try {
     const t0 = performance.now();
     const key = [params.size, params.worldSize, params.seed, params.frequency, params.octaves,
-                 params.persistence, params.lacunarity, params.exponent].join();
+                 params.persistence, params.lacunarity, params.exponent,
+                 params.terrainType, params.mountains, params.warp].join(); // [LANDFORMS]
     if (key !== rawKey) { // [EROSION] was cachedKey / cachedHeightfield
       cachedHeightfield = null; rawHeightfield = null; // let the old ones be freed first
       rawHeightfield = generateHeightfield(params);
@@ -259,7 +347,36 @@ async function regenerate() {
     // [WATER] Lakes and rivers (water.js): find the water, carve the river
     // channels. The sea needs nothing here: it's a level in the shader.
     // =========================================================================
-    const waterKey = fullKey + '|' + (params.water
+    // =========================================================================
+    // [LANDFORMS] Thermal erosion: steep slopes shed material down to the
+    // scree angle. After the droplets, so the scree piles up under the
+    // cliffs they left. Needs real metres: Height is part of its key.
+    // =========================================================================
+    const tKey = fullKey + '|' + (params.thermal
+      ? [params.thermalAngle, params.heightScale, params.erosionResolution].join() : 'no thermal');
+    let thermalCached = true;
+    if (tKey !== thermalKey) {
+      thermalCached = false;
+      const th0 = performance.now();
+      if (params.thermal) {
+        const result = await thermalErosion(erodedHeightfield,
+          { heightScale: params.heightScale, worldSize: params.worldSize, angle: params.thermalAngle,
+            resolution: params.erosionResolution },
+          async (fraction) => {
+            statusEl.textContent = `Scree slopes (thermal erosion): ${Math.round(fraction * 100)}%`;
+            await nextFrame();
+          });
+        thermalHeightfield = { size: erodedHeightfield.size, heights: result.heights };
+        thermalInfo = `${result.stats.iterations} passes at ${result.stats.resolution}²`;
+      } else {
+        thermalHeightfield = erodedHeightfield;
+        thermalInfo = 'off';
+      }
+      thermalMs = performance.now() - th0;
+      thermalKey = tKey;
+    }
+
+    const waterKey = tKey + '|' + (params.water // [LANDFORMS] was fullKey
       ? [params.lakes, params.riverCatchment, params.erosionResolution].join() : 'no water');
     let waterCached = true;
     if (waterKey !== cachedKey) {
@@ -268,17 +385,17 @@ async function regenerate() {
       if (params.water) {
         statusEl.textContent = 'Finding lakes and rivers…';
         await nextFrame();
-        waterResult = buildWater(erodedHeightfield, {
+        waterResult = buildWater(thermalHeightfield, { // [LANDFORMS] was erodedHeightfield
           resolution: params.erosionResolution, lakes: params.lakes,
           riverThreshold: params.riverCatchment / 100,
         });
-        cachedHeightfield = { size: erodedHeightfield.size, heights: waterResult.heights };
+        cachedHeightfield = { size: thermalHeightfield.size, heights: waterResult.heights };
         const cells = waterResult.water.size ** 2;
         waterInfo = `lakes ${(100 * waterResult.stats.lakeCells / cells).toFixed(1)}%, ` +
                     `river cells ${waterResult.stats.riverCells.toLocaleString()}`;
       } else {
         waterResult = null;
-        cachedHeightfield = erodedHeightfield;
+        cachedHeightfield = thermalHeightfield; // [LANDFORMS] was erodedHeightfield
         waterInfo = 'off';
       }
       waterMs = performance.now() - w0;
@@ -308,6 +425,7 @@ async function regenerate() {
     const t3 = performance.now();
 
     camera.setWorldSize(params.worldSize); // [WORLD SIZE]
+    if (pendingViewpoint) { pendingViewpoint = false; goToViewpoint(); } // [LANDFORMS]
     totalTriangles = terrain.triangleCount;
 
     // [GPU HEIGHTMAP] BEFORE: chunks * n*n vertices * 24 bytes.
@@ -323,6 +441,7 @@ async function regenerate() {
       `grid step  ${(params.worldSize / (params.size - 1)).toFixed(1)} m\n` + // [WORLD SIZE]
       `noise      ${(t1 - t0).toFixed(0)} ms${t1 - t0 < 1 ? ' (cached)' : ''}\n` +
       `erosion    ${erosionCached ? '0 ms (cached)' : erosionMs.toFixed(0) + ' ms'}, ${erosionInfo}\n` + // [EROSION]
+      `thermal    ${thermalCached ? '0 ms (cached)' : thermalMs.toFixed(0) + ' ms'}, ${thermalInfo}\n` + // [LANDFORMS]
       `water      ${waterCached ? '0 ms (cached)' : waterMs.toFixed(0) + ' ms'}, ${waterInfo}\n` +       // [WATER]
       `mesh       ${(t2 - tMesh).toFixed(0)} ms\n` +
       `normal map ${slopeMapCached ? '0 ms (cached)' : slopeMapMs.toFixed(0) + ' ms'}\n` + // [NORMAL MAP]
@@ -336,6 +455,7 @@ async function regenerate() {
     cachedHeightfield = null; cachedKey = ''; // don't keep a heightfield the GPU refused
     rawHeightfield = null; rawKey = '';       // [EROSION]
     erodedHeightfield = null; erodedKey = ''; // [WATER]
+    thermalHeightfield = null; thermalKey = ''; // [LANDFORMS]
     slopeMapKey = '';
     // The previous terrain is still on screen: put the size back to match it.
     if (lastGoodSize) $('size').value = lastGoodSize;
@@ -352,6 +472,10 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'heightScale',                     // [GPU HEIGHTMAP] instant now
                            'lodMode', 'lodDistance', 'morph', // [CDLOD]
                            'normalMap',                       // [NORMAL MAP]
+                           'materialRules', 'ao', 'filmic',    // [MATERIALS+LIGHT]
+                           'vegetation', 'trees', 'grass', 'forestCover', 'treeLine', 'treeDistance', // [VEGETATION]
+                           'viewText', // [CAMERA STATS] (read-only text, never rebuilds)
+                           'cameraSpeed', // [CAMERA SPEED]
                            'detail', 'detailLevels', 'detailStrength', // [DETAIL NOISE]
                            'splat', 'texScale', 'triplanar', 'heightBlend', // [TEXTURE SPLATTING]
                            'shadows', 'sunElevation', 'sunAzimuth', 'shadowSoftness', // [SHADOWS]
@@ -361,7 +485,8 @@ const DRAW_ONLY = new Set(['drawMode', 'culling', 'freeze', 'showBoxes', 'tintMo
                            'cloudDensity', 'cloudWind', 'cloudResolution',
                            'clock', 'timeOfDay', 'dayLength', 'latitude', 'dayOfYear', 'moonPhase', // [DAY/NIGHT]
                            'weatherPreset', 'weatherChange', 'precipitation', 'snowing', 'lightning', // [WEATHER]
-                           'wetness', 'snowCover']);
+                           'wetness', 'snowCover',
+                           'landscape']); // [LANDFORMS] (its own listener applies the preset)
 
 // [WEATHER] The weather. A preset starts a transition from the current values.
 const weather = new Weather();
@@ -390,7 +515,8 @@ for (const input of document.querySelectorAll('#panel input, #panel select')) {
   // 'input' fires continuously while dragging; 'change' fires on release.
   // [EROSION] Erosion takes about a second even on small grids: its slider
   // always waits for release.
-  const slow = input.id === 'erosionDensity' || input.id === 'riverCatchment'; // [WATER] rivers too
+  const slow = input.id === 'erosionDensity' || input.id === 'riverCatchment' || // [WATER] rivers too
+               input.id === 'thermalAngle'; // [LANDFORMS]
   input.addEventListener('input', () => {
     if (!slow && parseInt($('size').value, 10) <= LIVE_UPDATE_MAX_SIZE) regenerate();
     else readParams(); // just update the number labels
@@ -399,6 +525,56 @@ for (const input of document.querySelectorAll('#panel input, #panel select')) {
     if (input.type !== 'range' || slow || parseInt($('size').value, 10) > LIVE_UPDATE_MAX_SIZE) regenerate();
   });
 }
+// [LANDFORMS] Thermal erosion works in metres: with it on, Height rebuilds
+// (on release; Height is otherwise instant).
+$('heightScale').addEventListener('change', () => { if (params.thermal) regenerate(); });
+
+// [LANDFORMS] Landscape presets: realistic proportions in one go.
+//   Real mountain ranges: 1-4 km of relief, main ridges ~10-20 km apart,
+//   most slopes under 35 degrees. The old default (1 km wide, 220 m tall,
+//   hills 300 m apart) has the proportions of a model on a table.
+const LANDSCAPES = {
+  toy:    { size: 257,  worldSize: 1024,  terrainType: 'fbm',    frequency: 3,    octaves: 6, persistence: 0.5,  exponent: 1.6, heightScale: 220 },
+  hills:  { size: 513,  worldSize: 4096,  terrainType: 'fbm',    frequency: 0.6,  octaves: 7, persistence: 0.45, exponent: 1.2, heightScale: 300 },
+  alpine: { size: 1025, worldSize: 32768, terrainType: 'ridged', frequency: 0.12, octaves: 8, persistence: 0.45, exponent: 1.3, heightScale: 2500, mountains: 0.5, warp: 0.6 },
+  peaks:  { size: 1025, worldSize: 32768, terrainType: 'ridged', frequency: 0.09, octaves: 8, persistence: 0.45, exponent: 1.4, heightScale: 4000, mountains: 0.75, warp: 0.5 },
+};
+let pendingViewpoint = true; // the first terrain gets one too
+$('landscape').addEventListener('change', () => {
+  const preset = LANDSCAPES[$('landscape').value];
+  if (!preset) return; // "Custom"
+  for (const [id, value] of Object.entries(preset)) $(id).value = value;
+  pendingViewpoint = true;
+  regenerate();
+});
+// Any terrain setting changed by hand: the preset no longer applies.
+for (const id of ['size', 'worldSize', 'terrainType', 'frequency', 'octaves', 'persistence', 'exponent',
+                  'heightScale', 'mountains', 'warp', 'lacunarity']) {
+  $(id).addEventListener('input', () => { $('landscape').value = 'custom'; });
+}
+// A view from a valley: try spots on a coarse grid; a good one is low
+// ground (above the sea) with the highest mountains rising 3-12 km in
+// front of it (north). Stand a little above the ground there, looking north.
+function goToViewpoint() {
+  const W = params.worldSize, H = params.heightScale;
+  const ground = (x, z) => -heightAboveGround([x, 0, z]);
+  const sea = params.seaLevel * H;
+  let best = null;
+  for (let x = -0.35 * W; x <= 0.35 * W; x += W / 16) {
+    for (let z = -0.2 * W; z <= 0.42 * W; z += W / 16) {
+      const here = ground(x, z);
+      if (here < sea + 0.02 * H || here > sea + 0.3 * H) continue; // a valley, not the sea or a peak
+      let view = 0;
+      for (let d = 0.1; d <= 0.4; d += 0.05) view = Math.max(view, ground(x, z - d * W) - here);
+      if (!best || view > best.view) best = { x, z, here, view };
+    }
+  }
+  if (!best) best = { x: 0, z: 0.3 * W, here: Math.max(ground(0, 0.3 * W), sea) };
+  camera.position = [best.x, best.here + Math.max(60, H * 0.08), best.z];
+  camera.yaw = 0;
+  camera.pitch = 0.02;
+}
+
 $('randomSeed').addEventListener('click', () => {
   $('seed').value = Math.floor(Math.random() * 100000);
   regenerate();
@@ -417,7 +593,9 @@ window.addEventListener('keydown', (e) => {
                    KeyO: 'water',                                                    // [WATER] O
                    KeyK: 'atmosphere',                                               // [ATMOSPHERE] K
                    KeyU: 'clouds',                                                   // [CLOUDS] U
-                   KeyY: 'clock' }[e.code];                                          // [DAY/NIGHT] Y
+                   KeyY: 'clock',                                                    // [DAY/NIGHT] Y
+                   KeyI: 'materialRules', KeyJ: 'ao',                                // [MATERIALS+LIGHT] I, J
+                   KeyV: 'vegetation' }[e.code];                                     // [VEGETATION] V
   // [WEATHER] X: next weather preset.
   if (e.code === 'KeyX') {
     const select = $('weatherPreset');
@@ -447,6 +625,7 @@ let last = performance.now();
 let frames = 0, fpsTime = 0, fps = 0, cpuMs = 0, selectMs = 0;
 let shadowRebuilds = 0; // [SHADOWS] how often the shadow map was rebuilt
 let skyRebuilds = 0;    // [ATMOSPHERE] how often the sky texture was rebuilt
+let aoRebuilds = 0;     // [MATERIALS+LIGHT] how often the AO map was rebuilt
 let frozenCameraPos = null; // [GEOMIPMAPPING] LOD distances measured from here when frozen
 
 function frame(now) {
@@ -457,9 +636,15 @@ function frame(now) {
   if (fpsTime >= 0.5) { fps = frames / fpsTime; frames = 0; fpsTime = 0; }
 
   const c0 = performance.now();
+  // [CAMERA SPEED] The wheel changed the speed: move the slider along.
+  if (Math.abs(speedFromSlider(parseFloat($('cameraSpeed').value)) / camera.speed - 1) > 0.01) {
+    $('cameraSpeed').value = sliderFromSpeed(camera.speed);
+    showSpeed();
+  }
   camera.update(dt);
   const aspect = renderer.resize();
-  const viewProj = camera.viewProjection(aspect);
+  // [VEGETATION] near plane from the height above the ground (see camera.js)
+  const viewProj = camera.viewProjection(aspect, Math.max(heightAboveGround(camera.position), 0));
 
   // [FRUSTUM CULLING] Freeze: remember the matrix once, keep using it.
   const freeze = $('freeze').checked;
@@ -562,7 +747,19 @@ function frame(now) {
     cloudWind: params.cloudWind,
     cloudResolution: params.cloudResolution,
     weather: weather.frame(params), // [WEATHER]
+    // [MATERIALS+LIGHT]
+    materialRules: params.materialRules,
+    ao: params.ao,
+    filmic: params.filmic,
+    // [VEGETATION]
+    vegetation: params.vegetation,
+    trees: params.trees,
+    grass: params.grass,
+    forestCover: params.forestCover,
+    treeLine: params.treeLine,
+    treeDistance: params.treeDistance,
   });
+  if (r.aoRebuilt) aoRebuilds++; // [MATERIALS+LIGHT]
   cpuMs = cpuMs * 0.9 + (performance.now() - c0) * 0.1;
   selectMs = selectMs * 0.9 + r.selectMs * 0.1;
   if (r.shadowRebuilt) shadowRebuilds++; // [SHADOWS]
@@ -573,7 +770,11 @@ function frame(now) {
     : 'n/a in this browser';
   statsEl.textContent =
     `fps        ${fps.toFixed(0)}\n` +
-    `speed      ${(camera.speed * camera.speedMultiplier * 3.6).toFixed(0)} km/h (wheel)\n` +
+    // [CAMERA STATS] where you are, to share a view: paste this line into the
+    // console as terrain.view([...]) to come back to it.
+    `camera     [${camera.position.map((v) => v.toFixed(1)).join(', ')}, ${camera.yaw.toFixed(3)}, ${camera.pitch.toFixed(3)}]\n` +
+    `above gnd  ${heightAboveGround(camera.position).toFixed(1)} m\n` +
+    `speed      ${(camera.speed * camera.keyFactor() * 3.6).toFixed(0)} km/h (slider/wheel, Shift, Ctrl)\n` + // [SLOW KEY] keys [CAMERA SPEED] no multiplier
     `gpu frame  ${gpu}\n` +
     `cpu frame  ${cpuMs.toFixed(2)} ms\n` +
     // [CHUNKS] + [FRUSTUM CULLING] stats
@@ -591,6 +792,9 @@ function frame(now) {
     // number stay still while you fly, and climb while you drag the sun.
     (params.shadows ? `shadow map ${r.shadowSize}², rebuilt ${shadowRebuilds}×\n` : '') +
     (params.atmosphere ? `sky texture 128×64, rebuilt ${skyRebuilds}×\n` : '') + // [ATMOSPHERE]
+    (params.ao ? `ao map     ${r.aoSize}², rebuilt ${aoRebuilds}×\n` : '') + // [MATERIALS+LIGHT]
+    (r.treeShadows ? `tree shadow 2048² map, drawn every frame\n` : '') + // [TREE SHADOWS]
+    (r.vegetation ? `vegetation ${r.vegetation.treeInstances.toLocaleString()} tree + ${(r.vegetation.cardInstances || 0).toLocaleString()} leaf-card + ${r.vegetation.grassInstances.toLocaleString()} grass instances (${(r.vegetation.treeInstances ? 2 : 0) + (r.vegetation.grassInstances ? 1 : 0)} draws)\n` : '') + // [VEGETATION] [LEAF CARDS] leaf-card
     (r.cloudImage ? `clouds     ${r.cloudImage[0]}×${r.cloudImage[1]} image\n` : '') + // [CLOUDS]
     (params.clock ? `light      ${r.lightIsMoon ? 'moon' : 'sun'}\n` : '') + // [DAY/NIGHT]
     (r.particles ? `${params.snowing ? 'snowflakes' : 'raindrops '} ${r.particles.toLocaleString()} (1 draw call)\n` : '') + // [WEATHER]
@@ -602,6 +806,20 @@ function frame(now) {
 regenerate();
 requestAnimationFrame(frame);
 
+// [CAMERA STATS] The camera view as text, into a box (selected) and the clipboard.
+$('copyView').addEventListener('click', () => {
+  const v = [...camera.position.map((x) => +x.toFixed(1)), +camera.yaw.toFixed(3), +camera.pitch.toFixed(3)];
+  const text = `terrain.view(${JSON.stringify(v)})`;
+  const box = $('viewText');
+  box.style.display = 'block';
+  box.value = text;
+  box.select();
+  navigator.clipboard?.writeText(text).then(() => { $('copyView').textContent = 'Copied: camera view'; }, () => {});
+});
+
 // Handy for experiments in the browser console, e.g.
 //   terrain.camera.position = [0, 150, 0]
-window.terrain = { camera, renderer, params, heightAboveGround, weather }; // [WEATHER] weather
+window.terrain = { camera, renderer, params, heightAboveGround, weather, // [WEATHER] weather
+  // [CAMERA STATS] terrain.view([x, y, z, yaw, pitch]): jump to a view from the stats
+  view([x, y, z, yaw, pitch]) { camera.position = [x, y, z]; camera.yaw = yaw; camera.pitch = pitch; },
+};
